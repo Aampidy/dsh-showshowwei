@@ -9,8 +9,8 @@
  * 改动或配置关闭时，原样放行，回答不受影响。
  */
 import { randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 export const name = 'ai-deflavor'
@@ -28,6 +28,10 @@ const MARKS_FILE = 'ai-deflavor-marks.json'
 const MAX_MARKS = 500
 /** 单次润色的最长等待时间；超时回退原文，避免卡住主回答。 */
 const POLISH_TIMEOUT_MS = 90_000
+/** 允许工具执行技能时的等待上限：可能跑脚本，给足时间。 */
+const TOOL_TIMEOUT_MS = 180_000
+/** 深度润色时可以交给润色 agent 的工具。 */
+const PREFERRED_TOOLS = ['read', 'write', 'edit', 'glob', 'grep', 'bash', 'pwsh']
 /** 超过这个长度的原文不润色，避免润色 agent 截断。 */
 const MAX_ANSWER_CHARS = 24_000
 /** 少于这个长度的散文没有润色价值。 */
@@ -37,12 +41,8 @@ const MAX_SKILLS = 3
 /** 配置接口允许的请求体上限。 */
 const MAX_BODY_BYTES = 64 * 1024
 
-/** 润色 agent 的完整系统提示词（它会替换该 agent 原有的全部提示词段落）。 */
-const SYSTEM_PROMPT = `你是一名中文文字编辑，负责把 AI 助手已经写好的回答改写成自然、清楚、像人写的文字，同时原样保留技术内容。
-
-只输出改写后的正文。不要解释、不要前言、不要后记、不要"以下是"之类的引导语，也不要用代码块把整篇回答包起来。
-
-改写时的硬性要求：
+/** 两套提示词共用的改写要求。 */
+const REWRITE_RULES = `改写时的硬性要求：
 1. 保留原文的全部事实、数字、单位、结论和确定程度，不新增、不删减、不夸大。
 2. 原样保留 Markdown 结构：标题层级、列表、表格、链接、引用、代码块和行内代码；代码块里的内容一个字都不改。
 3. 原样保留文件名、路径、命令、URL、接口名、变量名和专有名词。
@@ -58,13 +58,37 @@ const SYSTEM_PROMPT = `你是一名中文文字编辑，负责把 AI 助手已�
 - 把"我们可以""建议您"改成直接说做什么。
 - 少用冒号、"——""值得注意的是""总的来说"。`
 
+/** 一次性改写用的完整系统提示词（它会替换该 agent 原有的全部提示词段落）。 */
+const SYSTEM_PROMPT = `你是一名中文文字编辑，负责把 AI 助手已经写好的回答改写成自然、清楚、像人写的文字，同时原样保留技术内容。
+
+只输出改写后的正文。不要解释、不要前言、不要后记、不要"以下是"之类的引导语，也不要用代码块把整篇回答包起来。
+
+${REWRITE_RULES}`
+
+/** 深度润色用的系统提示词：真的按技能流程跑脚本、读资料。 */
+function toolSystemPrompt(paths) {
+  return `你是一名中文文字编辑，要像真人使用这份技能那样，完整地把 AI 助手的回答润色一遍。
+
+工作方式：
+1. 原文在 ${paths.draft}，最终改写写进 ${paths.out}。
+2. 技能说明里要求跑的脚本（技能目录里有 scripts/）、要读的规则和参考资料，都要真的执行；命令用 bash 或 pwsh 跑，路径用技能给的绝对路径。
+3. 不要向用户提问，也不要等待确认。技能里"先交报告、等用户回复再改写"这类步骤视为已确认：读完报告后自己判断，直接改写。
+4. 改完再按技能要求复测一遍，把最终结果写进 ${paths.out}，并在最后一条回复里只输出改写后的正文。
+
+${REWRITE_RULES}`
+}
+
 /** 把用户选中的技能和原文拼成润色 agent 的输入。 */
-function buildUserPrompt(answer, skillText) {
+function buildUserPrompt(answer, skillText, deep) {
   const parts = []
   if (skillText.length > 0) {
     parts.push('先按下面的技能说明处理。技能说明与系统要求冲突时，以技能说明为准：', '', skillText, '')
   }
-  parts.push('下面是需要改写的助手回答，只输出改写后的正文：', '', '<<<<<<< 回答原文开始', answer, '>>>>>>> 回答原文结束')
+  if (deep) {
+    parts.push('下面是需要改写的助手回答。需要临时文件时自己创建，不要改动机器上的其它文件；只输出改写后的正文。', '', '<<<<<<< 回答原文开始', answer, '>>>>>>> 回答原文结束')
+  } else {
+    parts.push('下面是需要改写的助手回答，只输出改写后的正文：', '', '<<<<<<< 回答原文开始', answer, '>>>>>>> 回答原文结束')
+  }
   return parts.join('\n')
 }
 
@@ -84,7 +108,7 @@ function normalizeSettings(input) {
   const skills = Array.isArray(source.skills)
     ? [...new Set(source.skills.filter(name => typeof name === 'string' && name.trim() !== '').map(name => name.trim()))]
     : []
-  return { enabled: source.enabled !== false, skills }
+  return { enabled: source.enabled !== false, skills, tools: source.tools !== false }
 }
 
 /** 取一条消息里的纯文本，用来和润色结果比对。 */
@@ -96,6 +120,52 @@ function messageText(message) {
     .join('\n\n')
 }
 
+/** 深度润色的临时目录：原文、改写结果都放这里，跑完删掉。 */
+function createScratch(ctx, answer) {
+  try {
+    const directory = mkdtempSync(join(tmpdir(), 'ai-deflavor-'))
+    const scratch = { directory, draft: join(directory, 'draft.md'), out: join(directory, 'out.md') }
+    writeFileSync(scratch.draft, answer, 'utf8')
+    return scratch
+  } catch (error) {
+    ctx.logger.warn(`[ai-deflavor] 创建临时目录失败：${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+}
+
+/** 读润色 agent 写下的最终结果；没写或为空时返回 undefined。 */
+function readScratchOutput(scratch) {
+  if (scratch === undefined) return undefined
+  try {
+    const text = readFileSync(scratch.out, 'utf8').trim()
+    return text === '' ? undefined : text
+  } catch {
+    return undefined
+  }
+}
+
+/** 清掉临时目录，清理失败不影响回答。 */
+function cleanScratch(scratch) {
+  if (scratch === undefined) return
+  try {
+    rmSync(scratch.directory, { recursive: true, force: true })
+  } catch {
+    // 临时目录清理失败可以忽略。
+  }
+}
+
+/** 深度润色可用的工具：只保留当前环境真实注册过的，避免 restrict 报错。 */
+function allowedTools(ctx) {
+  const tools = ctx.get('tools')
+  if (tools === undefined || typeof tools.schemas !== 'function') return []
+  try {
+    const known = new Set(tools.schemas().map(schema => schema.name))
+    return PREFERRED_TOOLS.filter(name => known.has(name))
+  } catch {
+    return []
+  }
+}
+
 /**
  * 记录哪些回答是润色 agent 改写的，供界面打标签。
  *
@@ -104,20 +174,19 @@ function messageText(message) {
  */
 function createMarks(ctx) {
   const pending = new Map()
-  const ids = []
+  const entries = []
   const known = new Set()
   const file = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), MARKS_FILE)
   let timer
 
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8'))
-    if (Array.isArray(saved)) {
-      for (const id of saved) {
-        if (typeof id === 'string' && !known.has(id)) {
-          known.add(id)
-          ids.push(id)
-        }
-      }
+    // 旧版本存的是纯 id 数组，新版本存 { id, ms }。
+    for (const item of Array.isArray(saved) ? saved : []) {
+      const entry = typeof item === 'string' ? { id: item } : item
+      if (entry === null || typeof entry !== 'object' || typeof entry.id !== 'string' || known.has(entry.id)) continue
+      known.add(entry.id)
+      entries.push({ id: entry.id, ...(Number.isFinite(entry.ms) ? { ms: entry.ms } : {}) })
     }
   } catch {
     // 没有历史记录或文件损坏时从空开始。
@@ -129,7 +198,7 @@ function createMarks(ctx) {
     timer = setTimeout(() => {
       timer = undefined
       try {
-        writeFileSync(file, JSON.stringify(ids), 'utf8')
+        writeFileSync(file, JSON.stringify(entries), 'utf8')
       } catch (error) {
         ctx.logger.warn(`[ai-deflavor] 写入润色标记失败：${error instanceof Error ? error.message : String(error)}`)
       }
@@ -138,10 +207,10 @@ function createMarks(ctx) {
   }
 
   return {
-    /** 记下这次润色的结果，等回答落进会话日志后换成消息 id。 */
-    expect(sessionId, text) {
+    /** 记下这次润色的结果和耗时，等回答落进会话日志后换成消息 id。 */
+    expect(sessionId, text, durationMs) {
       const list = pending.get(sessionId) ?? []
-      list.push(text)
+      list.push({ text, durationMs })
       if (list.length > 4) list.shift()
       pending.set(sessionId, list)
     },
@@ -150,18 +219,18 @@ function createMarks(ctx) {
       const list = pending.get(sessionId)
       if (list === undefined) return
       const target = text.trim()
-      const index = list.findIndex(item => item.trim() === target)
+      const index = list.findIndex(item => item.text.trim() === target)
       if (index === -1) return
-      list.splice(index, 1)
+      const [matched] = list.splice(index, 1)
       if (known.has(messageId)) return
       known.add(messageId)
-      ids.push(messageId)
-      while (ids.length > MAX_MARKS) known.delete(ids.shift())
+      entries.push({ id: messageId, ...(Number.isFinite(matched.durationMs) ? { ms: matched.durationMs } : {}) })
+      while (entries.length > MAX_MARKS) known.delete(entries.shift().id)
       save()
     },
     /** 全部标记，最新的在最后。 */
     list() {
-      return [...ids]
+      return [...entries]
     },
   }
 }
@@ -303,10 +372,10 @@ function wrapFinalAnswer(ctx, settings, marks, polishing, options, inner) {
         ctx.logger.warn(`[ai-deflavor] 润色失败，保留原文：${error instanceof Error ? error.message : String(error)}`)
         return undefined
       })
-      const accepted = polished === undefined ? undefined : acceptableRewrite(original, polished)
+      const accepted = polished === undefined ? undefined : acceptableRewrite(original, polished.text)
       if (accepted !== undefined) {
-        // 先登记这次改写，等回答写进会话日志后客户端就能打上标签。
-        marks.expect(options.sessionId, accepted)
+        // 先登记这次改写和耗时，等回答写进会话日志后客户端就能打上标签。
+        marks.expect(options.sessionId, accepted, polished.durationMs)
         const index = heldIndexes.size > 0 ? Math.min(...heldIndexes) : 0
         yield { type: 'block-start', index, blockType: 'text' }
         yield { type: 'text-delta', index, text: accepted }
@@ -413,7 +482,10 @@ async function loadSkillText(ctx, agent, cwd, names, signal) {
   return parts.join('\n\n')
 }
 
-/** 对一段最终回答执行一次独立的润色 agent 调用；任何失败返回 undefined。 */
+/**
+ * 对一段最终回答执行一次独立的润色 agent 调用。
+ * @returns `{ text, durationMs }`，失败返回 undefined。
+ */
 async function polishAnswer(ctx, settings, polishing, options, original) {
   const agents = ctx.get('agents')
   if (agents === undefined || typeof options.provider !== 'string' || typeof options.model !== 'string') return undefined
@@ -424,11 +496,16 @@ async function polishAnswer(ctx, settings, polishing, options, original) {
 
   const cwd = cwdOf(ctx, parent)
   const skillText = await loadSkillText(ctx, parent, cwd, settings.skills, signal)
-  const prompt = buildUserPrompt(original, skillText)
+  // 深度润色：给润色 agent 临时目录和工具，让它按技能流程真跑一遍。
+  // 环境里没有可用工具时退回一次性改写，避免白等超时。
+  const toolAllow = settings.tools === true ? allowedTools(ctx) : []
+  const scratch = toolAllow.length > 0 ? createScratch(ctx, original) : undefined
+  const prompt = buildUserPrompt(original, skillText, scratch !== undefined)
+  const started = Date.now()
 
   const childId = randomUUID()
   const deadline = new AbortController()
-  const timer = setTimeout(() => deadline.abort(new Error('polish timeout')), POLISH_TIMEOUT_MS)
+  const timer = setTimeout(() => deadline.abort(new Error('polish timeout')), scratch === undefined ? POLISH_TIMEOUT_MS : TOOL_TIMEOUT_MS)
   const onAbort = () => { deadline.abort(signal.reason) }
   signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -443,13 +520,13 @@ async function polishAnswer(ctx, settings, polishing, options, original) {
     const creation = agents.create({
       sessionId: childId,
       meta: {
-        ...(cwd === undefined ? {} : { cwd }),
+        ...(cwd === undefined && scratch === undefined ? {} : { cwd: scratch?.directory ?? cwd }),
         ...(typeof header?.id === 'string' ? { parentSession: header.id } : {}),
         origin: 'subagent',
         delegationDepth: depth,
       },
       agentOptions: { provider: options.provider, model: options.model },
-      setup: (childCtx) => { installEditorAgent(ctx, childCtx) },
+      setup: (childCtx) => { installEditorAgent(ctx, childCtx, scratch, toolAllow) },
       signal: deadline.signal,
     })
     try {
@@ -461,30 +538,33 @@ async function polishAnswer(ctx, settings, polishing, options, original) {
     }
     const child = handle.agent
     const captured = await runChildTurn(child, prompt, deadline.signal)
-    return captured
+    // 深度润色优先用 agent 写下的结果文件，比它在回复里说的话可靠。
+    const text = readScratchOutput(scratch) ?? captured
+    return text === undefined ? undefined : { text, durationMs: Date.now() - started }
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
     polishing.delete(childId)
     if (handle !== undefined) await handle.dispose().catch(() => {})
+    cleanScratch(scratch)
   }
 }
 
-/** 给润色 agent 装配一套只用于改写的运行环境。 */
-function installEditorAgent(ctx, childCtx) {
+/** 给润色 agent 装配运行环境；有临时目录时允许它用工具跑技能脚本。 */
+function installEditorAgent(ctx, childCtx, scratch, toolAllow) {
   try {
     // 完整提示词：替换掉宿主编排的全部提示词段落。
     childCtx.systemPrompt.section({
       name: 'ai-deflavor:editor',
       order: 0,
-      text: SYSTEM_PROMPT,
+      text: scratch === undefined ? SYSTEM_PROMPT : toolSystemPrompt(scratch),
       complete: true,
       interpolate: false,
     })
     // 不要 AGENTS.md、时间等运行时上下文，保持输入干净。
     childCtx.systemPrompt.suppressRuntimeContext()
-    // 纯文本改写不需要任何工具。
-    childCtx.tools.restrict({ allow: [] })
+    // 深度润色放开几个文件/命令工具，其余情况工具全部关掉。
+    childCtx.tools.restrict({ allow: scratch === undefined ? [] : toolAllow })
   } catch (error) {
     ctx.logger.warn(`[ai-deflavor] 配置润色 agent 失败：${error instanceof Error ? error.message : String(error)}`)
   }
@@ -581,6 +661,7 @@ async function buildState(ctx, settings) {
   return {
     enabled: settings.enabled,
     skills: settings.skills,
+    tools: settings.tools,
     available: await listAvailableSkills(ctx),
     canSave: entry !== undefined && ctx.get('configEditor') !== undefined,
     maxSkills: MAX_SKILLS,
@@ -630,11 +711,13 @@ async function handleState(ctx, settings, req, res) {
       return
     }
     const body = await readJsonBody(req)
-    if (typeof body.enabled !== 'boolean' || (body.skills !== undefined && !Array.isArray(body.skills))) {
-      sendJson(res, 400, { message: 'enabled 必须是布尔值，skills 必须是字符串数组' })
+    if (typeof body.enabled !== 'boolean'
+      || (body.skills !== undefined && !Array.isArray(body.skills))
+      || (body.tools !== undefined && typeof body.tools !== 'boolean')) {
+      sendJson(res, 400, { message: 'enabled 和 tools 必须是布尔值，skills 必须是字符串数组' })
       return
     }
-    const next = normalizeSettings({ enabled: body.enabled, skills: body.skills })
+    const next = normalizeSettings({ enabled: body.enabled, skills: body.skills, tools: body.tools })
     const entry = ctx.fiber?.entry
     const editor = ctx.get('configEditor')
     if (entry === undefined || editor === undefined) {
@@ -644,7 +727,7 @@ async function handleState(ctx, settings, req, res) {
     // 先取状态再写配置：写入会重建插件，配置接口本身也会随之重建。
     const state = await buildState(ctx, next)
     try {
-      await editor.edit(entry, current => ({ ...current, enabled: next.enabled, skills: next.skills }))
+      await editor.edit(entry, current => ({ ...current, enabled: next.enabled, skills: next.skills, tools: next.tools }))
     } catch (error) {
       sendJson(res, 500, { message: error instanceof Error ? error.message : String(error) })
       return

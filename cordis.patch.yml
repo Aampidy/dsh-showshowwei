@@ -3,4 +3,5 @@
       name: '@local/ai-deflavor'
       config:
         enabled: true
+        tools: true
         skills: []

@@ -23,6 +23,8 @@ window.__ModuleLoader__.load({
       enabledHint: '开启后，每个最终回答会先被改写，再写入对话日志；原文不会出现在界面上。',
       skills: '润色技能',
       skillsHint: '技能说明会交给润色 agent，最多使用前 {max} 个。候选来自 .dsh/skills、~/.dsh/skills 和已安装的技能包。',
+      tools: '按技能完整执行',
+      toolsHint: '给润色 agent 文件读写和命令工具，让它真的跑技能里的脚本、读参考资料。会明显变慢，需要当前权限允许执行命令。',
       selected: '已选 {count}/{max}',
       loading: '读取中…',
       loadError: '读取配置失败：{message}',
@@ -45,6 +47,7 @@ window.__ModuleLoader__.load({
       srcRuntime: '运行时',
       srcOther: '技能',
       tag: '已润色',
+      tagTime: '已润色 {seconds} 秒',
       tagTitle: '这条回答由润色 agent 改写后写入对话',
     }
 
@@ -54,6 +57,8 @@ window.__ModuleLoader__.load({
       enabledHint: 'Each final answer is rewritten before it reaches the conversation log; the original text never appears in the UI.',
       skills: 'Polishing skills',
       skillsHint: 'Skill instructions are passed to the polishing agent; at most the first {max} are used. Candidates come from .dsh/skills, ~/.dsh/skills, and installed skill packages.',
+      tools: 'Run the skill fully',
+      toolsHint: 'Give the polishing agent file and command tools so it can run the skill\'s scripts and read its references. Noticeably slower; requires permission to execute commands.',
       selected: '{count}/{max} selected',
       loading: 'Loading…',
       loadError: 'Could not read the configuration: {message}',
@@ -76,6 +81,7 @@ window.__ModuleLoader__.load({
       srcRuntime: 'Runtime',
       srcOther: 'Skill',
       tag: 'Polished',
+      tagTime: 'Polished {seconds}s',
       tagTitle: 'This answer was rewritten by the polishing agent.',
     }
 
@@ -142,25 +148,34 @@ window.__ModuleLoader__.load({
     }
 
     /** 润色标记：短时间缓存，避免一次渲染给每条消息都发请求；并发请求合并成一个。 */
-    let marksCache = { at: 0, ids: new Set() }
+    let marksCache = { at: 0, marks: new Map() }
     let marksPending
     async function loadMarks(force) {
-      if (!force && Date.now() - marksCache.at < 2000) return marksCache.ids
+      if (!force && Date.now() - marksCache.at < 2000) return marksCache.marks
       if (marksPending === undefined) {
         marksPending = (async () => {
           const response = await fetch(MARKS_URL, { headers: { accept: 'application/json' } })
           const body = await response.json().catch(() => null)
           if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
-          marksCache = { at: Date.now(), ids: new Set(Array.isArray(body?.messages) ? body.messages : []) }
-          return marksCache.ids
+          const marks = new Map()
+          for (const item of Array.isArray(body?.messages) ? body.messages : []) {
+            if (typeof item === 'string') marks.set(item, undefined)
+            else if (item !== null && typeof item === 'object' && typeof item.id === 'string') {
+              marks.set(item.id, Number.isFinite(item.ms) ? item.ms : undefined)
+            }
+          }
+          marksCache = { at: Date.now(), marks }
+          return marks
         })()
         marksPending.then(() => { marksPending = undefined }, () => { marksPending = undefined })
       }
       return marksPending
     }
 
-    /** 已润色回答的标签样式。 */
+    /** 已润色回答的标签样式：贴在操作栏最右边。 */
     const TAG_STYLE = {
+      order: 9999,
+      marginLeft: 'auto',
       alignSelf: 'center',
       padding: '0 6px',
       border: '1px solid var(--dsw-alias-border-l1)',
@@ -174,7 +189,8 @@ window.__ModuleLoader__.load({
     /** 给润色过的最终回答加一个小标签；没有标记就不渲染。 */
     function PolishedTag(props) {
       const t = translate(props.t)
-      const [polished, setPolished] = React.useState(false)
+      // null 表示还没确认润色；有值表示润色过，ms 是耗时。
+      const [polished, setPolished] = React.useState(null)
       const messageId = props.messageId
       React.useEffect(() => {
         if (typeof messageId !== 'string' || messageId === '') return undefined
@@ -182,10 +198,10 @@ window.__ModuleLoader__.load({
         let timer
         const check = async (force) => {
           try {
-            const ids = await loadMarks(force)
+            const marks = await loadMarks(force)
             if (!active) return
-            if (ids.has(messageId)) {
-              setPolished(true)
+            if (marks.has(messageId)) {
+              setPolished({ ms: marks.get(messageId) })
               return
             }
             // 标记可能刚写下，稍后重取一次；历史消息重取也只是一次请求。
@@ -200,8 +216,10 @@ window.__ModuleLoader__.load({
           if (timer !== undefined) clearTimeout(timer)
         }
       }, [messageId])
-      if (!polished) return null
-      return h('span', { style: TAG_STYLE, title: t('tagTitle') }, t('tag'))
+      if (polished === null) return null
+      const seconds = Number.isFinite(polished.ms) ? (polished.ms / 1000).toFixed(1) : undefined
+      const label = seconds === undefined ? t('tag') : t('tagTime', { seconds })
+      return h('span', { style: TAG_STYLE, title: t('tagTitle') }, label)
     }
 
     /** 行配置页组件：本地草稿 + 一次保存。 */
@@ -214,7 +232,11 @@ window.__ModuleLoader__.load({
 
       const applyData = React.useCallback((data) => {
         setState({ status: 'ready', data, error: null })
-        setDraft({ enabled: data.enabled === true, skills: Array.isArray(data.skills) ? [...data.skills] : [] })
+        setDraft({
+          enabled: data.enabled === true,
+          skills: Array.isArray(data.skills) ? [...data.skills] : [],
+          tools: data.tools !== false,
+        })
       }, [])
 
       const load = React.useCallback(async () => {
@@ -239,6 +261,7 @@ window.__ModuleLoader__.load({
       const max = data !== null && Number.isSafeInteger(data.maxSkills) ? data.maxSkills : 3
       const dirty = data !== null && draft !== null
         && (draft.enabled !== data.enabled
+          || draft.tools !== (data.tools !== false)
           || draft.skills.length !== data.skills.length
           || draft.skills.some(name => !data.skills.includes(name)))
 
@@ -250,7 +273,7 @@ window.__ModuleLoader__.load({
           const response = await fetch(STATE_URL, {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ enabled: draft.enabled, skills: draft.skills }),
+            body: JSON.stringify({ enabled: draft.enabled, skills: draft.skills, tools: draft.tools }),
           })
           const body = await response.json().catch(() => null)
           if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
@@ -266,6 +289,12 @@ window.__ModuleLoader__.load({
       const toggleEnabled = () => {
         if (!canEdit) return
         setDraft(current => ({ ...current, enabled: !current.enabled }))
+        setNotice(null)
+      }
+
+      const toggleTools = () => {
+        if (!canEdit) return
+        setDraft(current => ({ ...current, tools: current.tools !== true }))
         setNotice(null)
       }
 
@@ -286,23 +315,29 @@ window.__ModuleLoader__.load({
 
       const reset = () => {
         if (data === null) return
-        setDraft({ enabled: data.enabled === true, skills: [...data.skills] })
+        setDraft({ enabled: data.enabled === true, skills: [...data.skills], tools: data.tools !== false })
         setNotice(null)
       }
 
-      const head = h('div', { className: 'adz-row' },
+      /** 一行开关：标题、说明和一个开关按钮。 */
+      const switchRow = (title, hint, checked, onToggle) => h('div', { className: 'adz-row' },
         h('div', null,
-          h('div', { className: 'adz-title' }, t('enabled')),
-          h('div', { className: 'adz-hint' }, t('enabledHint'))),
+          h('div', { className: 'adz-title' }, title),
+          h('div', { className: 'adz-hint' }, hint)),
         h('button', {
           type: 'button',
           role: 'switch',
-          'aria-checked': draft !== null && draft.enabled === true,
-          'aria-label': t('enabled'),
+          'aria-checked': checked,
+          'aria-label': title,
           className: 'adz-switch',
           disabled: !canEdit,
-          onClick: toggleEnabled,
+          onClick: onToggle,
         }, h('span', { className: 'adz-knob' })))
+
+      const head = switchRow(t('enabled'), t('enabledHint'), draft !== null && draft.enabled === true, toggleEnabled)
+      const toolsRow = draft === null
+        ? null
+        : switchRow(t('tools'), t('toolsHint'), draft.tools === true, toggleTools)
 
       let body
       if (state.status === 'loading' && data === null) {
@@ -367,6 +402,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'adz' },
         h('style', null, CSS),
         head,
+        toolsRow,
         body,
         noticeNode)
     }
