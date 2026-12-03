@@ -181,12 +181,16 @@ function createMarks(ctx) {
 
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8'))
-    // 旧版本存的是纯 id 数组，新版本存 { id, ms }。
+    // 旧版本存的是纯 id 数组，后来是 { id, ms }，现在是 { id, ms, tokens }。
     for (const item of Array.isArray(saved) ? saved : []) {
       const entry = typeof item === 'string' ? { id: item } : item
       if (entry === null || typeof entry !== 'object' || typeof entry.id !== 'string' || known.has(entry.id)) continue
       known.add(entry.id)
-      entries.push({ id: entry.id, ...(Number.isFinite(entry.ms) ? { ms: entry.ms } : {}) })
+      entries.push({
+        id: entry.id,
+        ...(Number.isFinite(entry.ms) ? { ms: entry.ms } : {}),
+        ...(Number.isFinite(entry.tokens) ? { tokens: entry.tokens } : {}),
+      })
     }
   } catch {
     // 没有历史记录或文件损坏时从空开始。
@@ -207,10 +211,10 @@ function createMarks(ctx) {
   }
 
   return {
-    /** 记下这次润色的结果和耗时，等回答落进会话日志后换成消息 id。 */
-    expect(sessionId, text, durationMs) {
+    /** 记下这次润色的结果、耗时和 token，等回答落进会话日志后换成消息 id。 */
+    expect(sessionId, text, durationMs, tokens) {
       const list = pending.get(sessionId) ?? []
-      list.push({ text, durationMs })
+      list.push({ text, durationMs, tokens })
       if (list.length > 4) list.shift()
       pending.set(sessionId, list)
     },
@@ -224,7 +228,11 @@ function createMarks(ctx) {
       const [matched] = list.splice(index, 1)
       if (known.has(messageId)) return
       known.add(messageId)
-      entries.push({ id: messageId, ...(Number.isFinite(matched.durationMs) ? { ms: matched.durationMs } : {}) })
+      entries.push({
+        id: messageId,
+        ...(Number.isFinite(matched.durationMs) ? { ms: matched.durationMs } : {}),
+        ...(Number.isFinite(matched.tokens) ? { tokens: matched.tokens } : {}),
+      })
       while (entries.length > MAX_MARKS) known.delete(entries.shift().id)
       save()
     },
@@ -374,8 +382,8 @@ function wrapFinalAnswer(ctx, settings, marks, polishing, options, inner) {
       })
       const accepted = polished === undefined ? undefined : acceptableRewrite(original, polished.text)
       if (accepted !== undefined) {
-        // 先登记这次改写和耗时，等回答写进会话日志后客户端就能打上标签。
-        marks.expect(options.sessionId, accepted, polished.durationMs)
+        // 先登记这次改写、耗时和 token，等回答写进会话日志后客户端就能打上标签。
+        marks.expect(options.sessionId, accepted, polished.durationMs, polished.tokens)
         const index = heldIndexes.size > 0 ? Math.min(...heldIndexes) : 0
         yield { type: 'block-start', index, blockType: 'text' }
         yield { type: 'text-delta', index, text: accepted }
@@ -484,7 +492,7 @@ async function loadSkillText(ctx, agent, cwd, names, signal) {
 
 /**
  * 对一段最终回答执行一次独立的润色 agent 调用。
- * @returns `{ text, durationMs }`，失败返回 undefined。
+ * @returns `{ text, durationMs, tokens }`，失败返回 undefined。
  */
 async function polishAnswer(ctx, settings, polishing, options, original) {
   const agents = ctx.get('agents')
@@ -537,10 +545,10 @@ async function polishAnswer(ctx, settings, polishing, options, original) {
       throw error
     }
     const child = handle.agent
-    const captured = await runChildTurn(child, prompt, deadline.signal)
+    const result = await runChildTurn(child, prompt, deadline.signal)
     // 深度润色优先用 agent 写下的结果文件，比它在回复里说的话可靠。
-    const text = readScratchOutput(scratch) ?? captured
-    return text === undefined ? undefined : { text, durationMs: Date.now() - started }
+    const text = readScratchOutput(scratch) ?? result?.text
+    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0 }
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
@@ -570,19 +578,33 @@ function installEditorAgent(ctx, childCtx, scratch, toolAllow) {
   }
 }
 
-/** 驱动润色 agent 完成一轮，返回它的文本；只有完整结束的一轮才接受。 */
+/** 一次模型调用的 token 总数；totalTokens 缺失时用输入加输出。 */
+function tokenCount(usage) {
+  if (usage === undefined || usage === null) return 0
+  if (Number.isFinite(usage.totalTokens)) return usage.totalTokens
+  const input = Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
+  const output = Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
+  return input + output
+}
+
+/** 驱动润色 agent 完成一轮，返回改写文本和这轮消耗的 token；只有完整结束的一轮才接受。 */
 async function runChildTurn(child, prompt, signal) {
   let captured
   let reason
+  let tokens = 0
   const done = new Promise((resolve) => {
     const off = child.ctx.on('session/event', (session, event) => {
       if (session !== child.session) return
-      if (event.type === 'assistant/message' && event.data.interrupted !== true) {
-        const text = event.data.message.content
-          .filter(block => block.type === 'text')
-          .map(block => block.text)
-          .join('')
-        if (text.trim() !== '') captured = text
+      if (event.type === 'assistant/message') {
+        // 工具模式下每个 step 各有一条消息，token 要累加。
+        tokens += tokenCount(event.data.usage)
+        if (event.data.interrupted !== true) {
+          const text = event.data.message.content
+            .filter(block => block.type === 'text')
+            .map(block => block.text)
+            .join('')
+          if (text.trim() !== '') captured = text
+        }
       }
       if (event.type === 'turn/end') {
         reason = event.data?.reason
@@ -599,7 +621,7 @@ async function runChildTurn(child, prompt, signal) {
   }
   // 被截断、报错或取消的一轮不可信，宁可回退原文。
   if (reason?.kind !== 'completed') return undefined
-  return captured
+  return { text: captured, tokens }
 }
 
 /** 信号中止时 reject，用于和子 agent 完成信号赛跑。 */

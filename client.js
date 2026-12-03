@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
       srcOther: '技能',
       tag: '已润色',
       tagTime: '已润色 {seconds} 秒',
+      tagTokens: '{tokens} tokens',
       tagTitle: '这条回答由润色 agent 改写后写入对话',
     }
 
@@ -82,6 +83,7 @@ window.__ModuleLoader__.load({
       srcOther: 'Skill',
       tag: 'Polished',
       tagTime: 'Polished {seconds}s',
+      tagTokens: '{tokens} tokens',
       tagTitle: 'This answer was rewritten by the polishing agent.',
     }
 
@@ -159,9 +161,12 @@ window.__ModuleLoader__.load({
           if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
           const marks = new Map()
           for (const item of Array.isArray(body?.messages) ? body.messages : []) {
-            if (typeof item === 'string') marks.set(item, undefined)
+            if (typeof item === 'string') marks.set(item, {})
             else if (item !== null && typeof item === 'object' && typeof item.id === 'string') {
-              marks.set(item.id, Number.isFinite(item.ms) ? item.ms : undefined)
+              marks.set(item.id, {
+                ...(Number.isFinite(item.ms) ? { ms: item.ms } : {}),
+                ...(Number.isFinite(item.tokens) ? { tokens: item.tokens } : {}),
+              })
             }
           }
           marksCache = { at: Date.now(), marks }
@@ -186,10 +191,15 @@ window.__ModuleLoader__.load({
       whiteSpace: 'nowrap',
     }
 
+    /** 千位以上的 token 缩成 1.2k，标签一行放得下。 */
+    function formatTokens(value) {
+      return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value)
+    }
+
     /** 给润色过的最终回答加一个小标签；没有标记就不渲染。 */
     function PolishedTag(props) {
       const t = translate(props.t)
-      // null 表示还没确认润色；有值表示润色过，ms 是耗时。
+      // null 表示还没确认润色；有值表示润色过，带耗时和 token。
       const [polished, setPolished] = React.useState(null)
       const messageId = props.messageId
       React.useEffect(() => {
@@ -201,7 +211,7 @@ window.__ModuleLoader__.load({
             const marks = await loadMarks(force)
             if (!active) return
             if (marks.has(messageId)) {
-              setPolished({ ms: marks.get(messageId) })
+              setPolished(marks.get(messageId) ?? {})
               return
             }
             // 标记可能刚写下，稍后重取一次；历史消息重取也只是一次请求。
@@ -217,8 +227,10 @@ window.__ModuleLoader__.load({
         }
       }, [messageId])
       if (polished === null) return null
-      const seconds = Number.isFinite(polished.ms) ? (polished.ms / 1000).toFixed(1) : undefined
-      const label = seconds === undefined ? t('tag') : t('tagTime', { seconds })
+      const parts = []
+      if (Number.isFinite(polished.ms)) parts.push(t('tagTime', { seconds: (polished.ms / 1000).toFixed(1) }))
+      if (Number.isFinite(polished.tokens)) parts.push(t('tagTokens', { tokens: formatTokens(polished.tokens) }))
+      const label = parts.length === 0 ? t('tag') : parts.join(' · ')
       return h('span', { style: TAG_STYLE, title: t('tagTitle') }, label)
     }
 
