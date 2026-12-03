@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "description": "回答显示前交给独立润色 agent 去掉 AI 腔调的 DSH 插件",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aampidy/dsh-showshowwei.git"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

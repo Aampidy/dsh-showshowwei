@@ -1,16 +1,14 @@
-# 去 AI 味
+# dsh-showshowwei
 
-​	这话我记下了。
-​	这话我心里有数。
-​	你这话是在问别人,还是在问自己?
-​	行,这话我认。
-​	这话,你自己信吗?
-​	这笔账,我记着。
-​	我听着,你往下讲。
+DSH（DeepSeek Harness）插件：助手的最终回答在写进会话日志之前，先交给一个独立的润色子 agent 改写，界面和后续上下文看到的都是改写后的文字。
 
-大肥鱼输出的内容有严重的AI腔调，而且根本看不懂，这严重影响了 vibe coding 的效率。
+大肥鱼（DeepSeek）输出的内容有严重的 AI 腔调，而且根本看不懂，这严重影响了 vibe coding 的效率。于是有了 dsh-showshowwei。
 
-于是，我开发了 dsh-showshowwei 插件，大肥鱼的最终回答在写进会话日志之前，先交给一个独立的润色子 agent 改写，界面和后续上下文看到的都是改写后的文字。
+改写后的回答大致是这个语气：
+
+> 这话我记下了。这话我心里有数。你这话是在问别人，还是在问自己？行，这话我认。这话，你自己信吗？这笔账，我记着。我听着，你往下讲。
+
+在 DSH 0.2.2-rc.5 桌面版上开发和测试。
 
 ## 工作方式
 
@@ -36,10 +34,15 @@
 
 ## 安装
 
-插件以本地目录链接到 profile，不走 npm。
+插件以本地目录链接进 profile，不走 npm。
 
-1. 把仓库放到任意位置。
-2. 编辑 profile 的 `package.json`：
+1. 克隆仓库到任意位置：
+
+   ```bash
+   git clone https://github.com/Aampidy/dsh-showshowwei.git
+   ```
+
+2. 打开 profile 的 `package.json`，桌面版在 `~/.dsh/profiles/desktop/package.json`。把 `@local/ai-deflavor` 加进 `dsh.profile.bundles` 和 `dependencies`：
 
    ```json
    {
@@ -53,12 +56,13 @@
        }
      },
      "dependencies": {
-       "@local/ai-deflavor": "link:D:/WorkProjects/dsh-plugins/dsh-showshowwei"
+       "@local/ai-deflavor": "link:/path/to/dsh-showshowwei"
      }
    }
    ```
 
-   路径换成实际目录。
+   `link:` 后面换成克隆下来的目录。Windows 写成 `link:D:/path/to/dsh-showshowwei`，反斜杠在 JSON 里要转义，正斜杠更省事。
+
 3. 可选：在 profile 的 `cordis.patch.yml` 里加一行，指定默认配置（见下一节）。
 4. 重启桌面应用。
 
@@ -120,6 +124,7 @@ cordis.patch.yml    组合包补丁
 locale/             插件标题与说明
 docs/DETAIL.md      更细的说明
 icon.svg            插件图标
+LICENSE             MIT 许可证
 ```
 
 ## 开发
@@ -127,3 +132,7 @@ icon.svg            插件图标
 改 Host 代码后重启桌面应用，改 `client.js` 后刷新页面。提交前可以用 `node --check index.js` 和 `node --check client.js` 过一遍语法。
 
 更细的流程、取舍和限制写在 [docs/DETAIL.md](docs/DETAIL.md)。
+
+## 许可
+
+MIT
