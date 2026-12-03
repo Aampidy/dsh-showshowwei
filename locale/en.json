@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AI-flavor remover",
+    "description": "Hands every answer to an independent polishing agent before it reaches the conversation log.",
+    "detail": "docs/DETAIL.md"
+  }
+}

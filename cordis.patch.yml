@@ -1,0 +1,6 @@
+- insert:
+    - id: ai-deflavor
+      name: '@local/ai-deflavor'
+      config:
+        enabled: true
+        skills: []

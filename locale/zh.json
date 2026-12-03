@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "去 AI 味",
+    "description": "回答显示前交给一个独立的润色 agent，去掉 AI 腔调后再写入对话日志。",
+    "detail": "docs/DETAIL.md"
+  }
+}

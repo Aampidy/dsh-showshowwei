@@ -1,0 +1,399 @@
+/**
+ * 去 AI 味插件的浏览器半边：在「插件」面板里本组合包的行上打开配置页，
+ * 编辑开关和润色技能。页面只通过 /ai-deflavor/state 读写 Host 状态。
+ */
+window.__ModuleLoader__.load({
+  id: '@local/ai-deflavor',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    /** 文案命名空间。 */
+    const NS = 'ai-deflavor'
+    /** 行配置页的键：`<包名>#<补丁行 id>`，必须与 cordis.patch.yml 一致。 */
+    const ROW_KEY = '@local/ai-deflavor#ai-deflavor'
+    /** 与 Host 配置接口约定的路径。 */
+    const STATE_URL = '/ai-deflavor/state'
+    /** 与 Host 约定的润色标记接口。 */
+    const MARKS_URL = '/ai-deflavor/marks'
+
+    const zh = {
+      summary: '回答显示前，交给独立的润色 agent 去掉 AI 腔调。',
+      enabled: '启用去 AI 味',
+      enabledHint: '开启后，每个最终回答会先被改写，再写入对话日志；原文不会出现在界面上。',
+      skills: '润色技能',
+      skillsHint: '技能说明会交给润色 agent，最多使用前 {max} 个。候选来自 .dsh/skills、~/.dsh/skills 和已安装的技能包。',
+      selected: '已选 {count}/{max}',
+      loading: '读取中…',
+      loadError: '读取配置失败：{message}',
+      saveError: '保存失败：{message}',
+      saved: '已保存，插件已重新载入。',
+      saving: '保存中…',
+      save: '保存',
+      reset: '撤销修改',
+      refresh: '刷新',
+      dirty: '有未保存的修改',
+      empty: '还没有可用技能。把技能放到 .dsh/skills/ 或 ~/.dsh/skills/ 后点「刷新」。',
+      unavailable: '不可用',
+      noSave: '当前环境不能保存插件配置，开关和选择不会生效。',
+      limit: '最多选择 {max} 个技能。',
+      reloadHint: '保存后插件会重载一次，正在进行的润色会回退为原文。',
+      srcProject: '项目',
+      srcUser: '用户',
+      srcBundled: '内置',
+      srcCustom: '自定义',
+      srcRuntime: '运行时',
+      srcOther: '技能',
+      tag: '已润色',
+      tagTitle: '这条回答由润色 agent 改写后写入对话',
+    }
+
+    const en = {
+      summary: 'Give every answer to an independent polishing agent before it is shown.',
+      enabled: 'Enable AI-flavor removal',
+      enabledHint: 'Each final answer is rewritten before it reaches the conversation log; the original text never appears in the UI.',
+      skills: 'Polishing skills',
+      skillsHint: 'Skill instructions are passed to the polishing agent; at most the first {max} are used. Candidates come from .dsh/skills, ~/.dsh/skills, and installed skill packages.',
+      selected: '{count}/{max} selected',
+      loading: 'Loading…',
+      loadError: 'Could not read the configuration: {message}',
+      saveError: 'Could not save: {message}',
+      saved: 'Saved; the plugin reloaded.',
+      saving: 'Saving…',
+      save: 'Save',
+      reset: 'Discard changes',
+      refresh: 'Refresh',
+      dirty: 'Unsaved changes',
+      empty: 'No skills available. Put skills under .dsh/skills/ or ~/.dsh/skills/ and press Refresh.',
+      unavailable: 'Unavailable',
+      noSave: 'This environment cannot save plugin configuration; changes will not apply.',
+      limit: 'Select at most {max} skills.',
+      reloadHint: 'Saving reloads the plugin once; a polish in progress falls back to the original text.',
+      srcProject: 'Project',
+      srcUser: 'User',
+      srcBundled: 'Built-in',
+      srcCustom: 'Custom',
+      srcRuntime: 'Runtime',
+      srcOther: 'Skill',
+      tag: 'Polished',
+      tagTitle: 'This answer was rewritten by the polishing agent.',
+    }
+
+    /** 技能来源对应的文案键。 */
+    const SOURCE_LABELS = {
+      'project-dsh': 'srcProject',
+      'project-agents': 'srcProject',
+      'user-dsh': 'srcUser',
+      'user-agents': 'srcUser',
+      bundled: 'srcBundled',
+      custom: 'srcCustom',
+      runtime: 'srcRuntime',
+    }
+
+    const CSS = `
+      .adz { display:flex; flex-direction:column; gap:16px; color:var(--dsw-alias-label-primary); font-size:13px; line-height:1.5; }
+      .adz-row { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; padding:12px 14px; border:1px solid var(--dsw-alias-border-l1); border-radius:10px; background:var(--dsw-alias-bg-layer-1); }
+      .adz-title { font-weight:600; }
+      .adz-hint { color:var(--dsw-alias-label-secondary); font-size:12px; margin-top:2px; }
+      .adz-switch { width:40px; height:22px; border-radius:11px; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-2); position:relative; cursor:pointer; padding:0; flex:none; transition:background .15s ease,border-color .15s ease; }
+      .adz-switch[aria-checked="true"] { background:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); }
+      .adz-switch:disabled { opacity:.55; cursor:default; }
+      .adz-knob { position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%; background:var(--dsw-alias-label-secondary); transition:transform .15s ease; }
+      .adz-switch[aria-checked="true"] .adz-knob { background:var(--dsw-alias-bg-base); transform:translateX(18px); }
+      .adz-section { display:flex; flex-direction:column; gap:8px; }
+      .adz-section-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+      .adz-section-title { font-weight:600; }
+      .adz-list { display:flex; flex-direction:column; border:1px solid var(--dsw-alias-border-l1); border-radius:10px; overflow:hidden; background:var(--dsw-alias-bg-layer-1); }
+      .adz-item { display:flex; align-items:flex-start; gap:10px; padding:10px 14px; border-top:1px solid var(--dsw-alias-border-l1); cursor:pointer; }
+      .adz-item:first-child { border-top:none; }
+      .adz-item:hover { background:var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2)); }
+      .adz-item input { margin:3px 0 0; accent-color:var(--dsw-alias-brand-primary); flex:none; }
+      .adz-name { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
+      .adz-source { margin-left:6px; color:var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); font-size:11px; font-weight:400; }
+      .adz-desc { color:var(--dsw-alias-label-secondary); font-size:12px; margin-top:2px; }
+      .adz-empty { padding:16px; color:var(--dsw-alias-label-secondary); font-size:12px; border:1px dashed var(--dsw-alias-border-l1); border-radius:10px; }
+      .adz-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+      .adz-button { font:inherit; font-size:12px; padding:5px 12px; border-radius:8px; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); cursor:pointer; }
+      /* 主题里 brand-primary 是反相底色：浅色主题近黑、深色主题近白，文字必须用底色才算得清。 */
+      .adz-button[data-variant="primary"] { background:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-bg-base); }
+      .adz-button:disabled { opacity:.5; cursor:default; }
+      .adz-notice { font-size:12px; }
+      .adz-notice[data-kind="error"] { color:var(--dsw-alias-state-error-primary); }
+      .adz-notice[data-kind="ok"] { color:var(--dsw-alias-state-success-primary); }
+      .adz-notice[data-kind="dirty"] { color:var(--dsw-alias-state-warn-primary); }
+    `
+
+    /** 取文案：先用界面语言，语言没覆盖时退回中文。 */
+    function translate(translateText) {
+      return (key, params) => {
+        const injected = typeof translateText === 'function' ? translateText(key, params) : undefined
+        const template = typeof injected === 'string' && injected !== key ? injected : (zh[key] ?? key)
+        if (params === undefined || typeof template !== 'string') return template
+        return template.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match))
+      }
+    }
+
+    /** 读取 Host 状态。 */
+    async function fetchState() {
+      const response = await fetch(STATE_URL, { headers: { accept: 'application/json' } })
+      const body = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
+      return body
+    }
+
+    /** 润色标记：短时间缓存，避免一次渲染给每条消息都发请求；并发请求合并成一个。 */
+    let marksCache = { at: 0, ids: new Set() }
+    let marksPending
+    async function loadMarks(force) {
+      if (!force && Date.now() - marksCache.at < 2000) return marksCache.ids
+      if (marksPending === undefined) {
+        marksPending = (async () => {
+          const response = await fetch(MARKS_URL, { headers: { accept: 'application/json' } })
+          const body = await response.json().catch(() => null)
+          if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
+          marksCache = { at: Date.now(), ids: new Set(Array.isArray(body?.messages) ? body.messages : []) }
+          return marksCache.ids
+        })()
+        marksPending.then(() => { marksPending = undefined }, () => { marksPending = undefined })
+      }
+      return marksPending
+    }
+
+    /** 已润色回答的标签样式。 */
+    const TAG_STYLE = {
+      alignSelf: 'center',
+      padding: '0 6px',
+      border: '1px solid var(--dsw-alias-border-l1)',
+      borderRadius: '999px',
+      color: 'var(--dsw-alias-label-secondary)',
+      fontSize: '11px',
+      lineHeight: '16px',
+      whiteSpace: 'nowrap',
+    }
+
+    /** 给润色过的最终回答加一个小标签；没有标记就不渲染。 */
+    function PolishedTag(props) {
+      const t = translate(props.t)
+      const [polished, setPolished] = React.useState(false)
+      const messageId = props.messageId
+      React.useEffect(() => {
+        if (typeof messageId !== 'string' || messageId === '') return undefined
+        let active = true
+        let timer
+        const check = async (force) => {
+          try {
+            const ids = await loadMarks(force)
+            if (!active) return
+            if (ids.has(messageId)) {
+              setPolished(true)
+              return
+            }
+            // 标记可能刚写下，稍后重取一次；历史消息重取也只是一次请求。
+            if (!force) timer = setTimeout(() => { void check(true) }, 1200)
+          } catch {
+            // 拿不到标记就按未润色处理，不影响阅读。
+          }
+        }
+        void check(false)
+        return () => {
+          active = false
+          if (timer !== undefined) clearTimeout(timer)
+        }
+      }, [messageId])
+      if (!polished) return null
+      return h('span', { style: TAG_STYLE, title: t('tagTitle') }, t('tag'))
+    }
+
+    /** 行配置页组件：本地草稿 + 一次保存。 */
+    function ConfigPage(props) {
+      const t = translate(props.t)
+      const [state, setState] = React.useState({ status: 'loading', data: null, error: null })
+      const [draft, setDraft] = React.useState(null)
+      const [saving, setSaving] = React.useState(false)
+      const [notice, setNotice] = React.useState(null)
+
+      const applyData = React.useCallback((data) => {
+        setState({ status: 'ready', data, error: null })
+        setDraft({ enabled: data.enabled === true, skills: Array.isArray(data.skills) ? [...data.skills] : [] })
+      }, [])
+
+      const load = React.useCallback(async () => {
+        setState(current => ({ ...current, status: 'loading', error: null }))
+        try {
+          applyData(await fetchState())
+        } catch (error) {
+          setState({ status: 'error', data: null, error: String(error?.message ?? error) })
+          setDraft(null)
+        }
+      }, [applyData])
+
+      React.useEffect(() => {
+        if (props.view === 'summary') return
+        void load()
+      }, [load, props.view])
+
+      if (props.view === 'summary') return h('span', null, t('summary'))
+
+      const data = state.data
+      const canEdit = draft !== null && data !== null && data.canSave === true && !saving
+      const max = data !== null && Number.isSafeInteger(data.maxSkills) ? data.maxSkills : 3
+      const dirty = data !== null && draft !== null
+        && (draft.enabled !== data.enabled
+          || draft.skills.length !== data.skills.length
+          || draft.skills.some(name => !data.skills.includes(name)))
+
+      const save = async () => {
+        if (draft === null || data === null || !canEdit) return
+        setSaving(true)
+        setNotice(null)
+        try {
+          const response = await fetch(STATE_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ enabled: draft.enabled, skills: draft.skills }),
+          })
+          const body = await response.json().catch(() => null)
+          if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
+          applyData(body)
+          setNotice({ kind: 'ok', text: t('saved') })
+        } catch (error) {
+          setNotice({ kind: 'error', text: t('saveError', { message: String(error?.message ?? error) }) })
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      const toggleEnabled = () => {
+        if (!canEdit) return
+        setDraft(current => ({ ...current, enabled: !current.enabled }))
+        setNotice(null)
+      }
+
+      const toggleSkill = (name) => {
+        if (!canEdit || draft === null) return
+        if (draft.skills.includes(name)) {
+          setDraft({ ...draft, skills: draft.skills.filter(item => item !== name) })
+          setNotice(null)
+          return
+        }
+        if (draft.skills.length >= max) {
+          setNotice({ kind: 'error', text: t('limit', { max }) })
+          return
+        }
+        setDraft({ ...draft, skills: [...draft.skills, name] })
+        setNotice(null)
+      }
+
+      const reset = () => {
+        if (data === null) return
+        setDraft({ enabled: data.enabled === true, skills: [...data.skills] })
+        setNotice(null)
+      }
+
+      const head = h('div', { className: 'adz-row' },
+        h('div', null,
+          h('div', { className: 'adz-title' }, t('enabled')),
+          h('div', { className: 'adz-hint' }, t('enabledHint'))),
+        h('button', {
+          type: 'button',
+          role: 'switch',
+          'aria-checked': draft !== null && draft.enabled === true,
+          'aria-label': t('enabled'),
+          className: 'adz-switch',
+          disabled: !canEdit,
+          onClick: toggleEnabled,
+        }, h('span', { className: 'adz-knob' })))
+
+      let body
+      if (state.status === 'loading' && data === null) {
+        body = h('div', { className: 'adz-empty' }, t('loading'))
+      } else if (state.status === 'error') {
+        body = h('div', { className: 'adz-notice', 'data-kind': 'error' }, t('loadError', { message: state.error ?? '' }))
+      } else if (data !== null && draft !== null) {
+        const available = Array.isArray(data.available) ? data.available : []
+        const missing = draft.skills
+          .filter(name => !available.some(item => item.name === name))
+          .map(name => ({ name, description: '', missing: true }))
+        const rows = [...available, ...missing]
+        body = h('div', { className: 'adz-section' },
+          h('div', { className: 'adz-section-head' },
+            h('div', { className: 'adz-section-title' }, t('skills')),
+            h('button', { type: 'button', className: 'adz-button', disabled: saving, onClick: () => { void load() } }, t('refresh'))),
+          h('div', { className: 'adz-hint' }, t('skillsHint', { max })),
+          data.canSave === false
+            ? h('div', { className: 'adz-notice', 'data-kind': 'error' }, t('noSave'))
+            : null,
+          rows.length === 0
+            ? h('div', { className: 'adz-empty' }, t('empty'))
+            : h('div', { className: 'adz-list' }, rows.map(item => {
+              const selected = draft.skills.includes(item.name)
+              const sourceLabel = item.missing === true
+                ? t('unavailable')
+                : t(SOURCE_LABELS[item.source] ?? 'srcOther')
+              return h('label', { key: item.name, className: 'adz-item' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: selected,
+                  disabled: !canEdit,
+                  onChange: () => { toggleSkill(item.name) },
+                }),
+                h('div', null,
+                  h('div', null,
+                    h('span', { className: 'adz-name' }, item.name),
+                    h('span', { className: 'adz-source' }, sourceLabel)),
+                  item.description === undefined || item.description === ''
+                    ? null
+                    : h('div', { className: 'adz-desc' }, item.description)))
+            })),
+          h('div', { className: 'adz-actions' },
+            h('button', {
+              type: 'button',
+              className: 'adz-button',
+              'data-variant': 'primary',
+              disabled: !canEdit || !dirty,
+              onClick: () => { void save() },
+            }, saving ? t('saving') : t('save')),
+            h('button', { type: 'button', className: 'adz-button', disabled: !canEdit || !dirty || saving, onClick: reset }, t('reset')),
+            h('div', { className: 'adz-hint' }, t('selected', { count: draft.skills.length, max }))),
+          h('div', { className: 'adz-hint' }, t('reloadHint')))
+      } else {
+        body = null
+      }
+
+      const noticeNode = notice !== null
+        ? h('div', { className: 'adz-notice', 'data-kind': notice.kind }, notice.text)
+        : (dirty ? h('div', { className: 'adz-notice', 'data-kind': 'dirty' }, t('dirty')) : null)
+
+      return h('div', { className: 'adz' },
+        h('style', null, CSS),
+        head,
+        body,
+        noticeNode)
+    }
+
+    return {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ai-deflavor: 文案')
+        // 用当前界面语言取词条；绑定不到时页面退回中文。
+        let translateText
+        try {
+          translateText = typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : undefined
+        } catch {
+          translateText = undefined
+        }
+        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config',
+          key: ROW_KEY,
+          locale: NS,
+        }, props => h(ConfigPage, { ...props, t: translateText })))
+        // 每条最终回答的操作栏里加「已润色」标签。
+        ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
+          name: 'conversation.chat.assistant-actions',
+          id: 'ai-deflavor',
+          order: 5,
+        }, props => h(PolishedTag, { ...props, t: translateText })))
+      },
+    }
+  },
+})
