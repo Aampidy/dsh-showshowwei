@@ -543,7 +543,7 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
         delegationDepth: depth,
       },
       agentOptions: { provider: options.provider, model: options.model },
-      setup: (childCtx, agent) => { mode.deep = installEditorAgent(ctx, childCtx, agent, scratch, toolAllow) },
+      setup: (childCtx) => { installEditorAgent(ctx, childCtx, scratch) },
       signal: deadline.signal,
     })
     try {
@@ -554,6 +554,8 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
       throw error
     }
     const child = handle.agent
+    // 预设的工具要等创建完才注册齐，所以限制放在这里，而不是 setup 里。
+    mode.deep = scratch === undefined ? false : restrictEditorTools(child, toolAllow)
     const result = await runChildTurn(child, prompt, deadline.signal)
     // 深度润色优先用 agent 写下的结果文件，比它在回复里说的话可靠。
     const text = readScratchOutput(scratch) ?? result?.text
@@ -568,41 +570,52 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   }
 }
 
-/** 给润色 agent 装配运行环境；真的拿到工具才走深度提示词。 */
-function installEditorAgent(ctx, childCtx, agent, scratch, toolAllow) {
+/** setup 阶段只装提示词；工具要等 agent 建好、预设注册齐了才能限制。 */
+function installEditorAgent(ctx, childCtx, scratch) {
   try {
-    const tools = childCtx.get('tools')
-    // 子 agent 沿用了主 agent 的预设，但它的视图里未必有这些文件名；只允许它真能看到的。
-    let allow = []
-    if (scratch !== undefined && tools !== undefined && typeof tools.schemas === 'function') {
-      try {
-        const visible = new Set(tools.schemas(agent).map(schema => schema.name))
-        allow = toolAllow.filter(name => visible.has(name))
-      } catch {
-        allow = []
-      }
-    }
-    const deep = scratch !== undefined && allow.length > 0
     // 完整提示词：替换掉宿主编排的全部提示词段落。
     childCtx.systemPrompt.section({
       name: 'ai-deflavor:editor',
       order: 0,
-      text: deep ? toolSystemPrompt(scratch) : SYSTEM_PROMPT,
+      text: scratch === undefined ? SYSTEM_PROMPT : toolSystemPrompt(scratch),
       complete: true,
       interpolate: false,
     })
     // 不要 AGENTS.md、时间等运行时上下文，保持输入干净。
     childCtx.systemPrompt.suppressRuntimeContext()
+    if (scratch !== undefined) return
+    // 一次性改写不需要任何工具，直接全关。
+    const tools = childCtx.get('tools')
+    if (tools !== undefined && typeof tools.restrict === 'function') tools.restrict({ allow: [] })
+  } catch (error) {
+    ctx.logger.warn(`[ai-deflavor] 配置润色 agent 失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
+ * 只留文件与命令工具，防止润色 agent 拿着几十个无关工具乱试。
+ * @returns 是否真的留下了工具；false 表示这轮只能按一次性改写跑。
+ */
+function restrictEditorTools(agent, toolAllow) {
+  try {
+    const tools = agent.ctx?.get?.('tools')
     if (tools === undefined || typeof tools.restrict !== 'function') return false
+    let allow = []
     try {
-      tools.restrict({ allow: deep ? allow : [] })
+      const visible = new Set(tools.schemas(agent).map(schema => schema.name))
+      allow = toolAllow.filter(name => visible.has(name))
+    } catch {
+      allow = []
+    }
+    try {
+      tools.restrict({ allow })
     } catch {
       // 名字对不上时 restrict 会整体失败；宁可退成没有工具，也别塞满无关工具。
       tools.restrict({ allow: [] })
+      return false
     }
-    return deep
-  } catch (error) {
-    ctx.logger.warn(`[ai-deflavor] 配置润色 agent 失败：${error instanceof Error ? error.message : String(error)}`)
+    return allow.length > 0
+  } catch {
     return false
   }
 }
