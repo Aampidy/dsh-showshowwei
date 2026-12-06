@@ -74,8 +74,9 @@ function toolSystemPrompt(paths) {
 工作方式：
 1. 原文在 ${paths.draft}，最终改写写进 ${paths.out}；同样的原文也贴在用户消息里，文件读不到时直接改消息里的那份。
 2. 技能说明里要求跑的脚本（技能目录里有 scripts/）、要读的规则和参考资料，都要真的执行；命令用 bash 或 pwsh 跑，路径用技能给的绝对路径。
-3. 不要向用户提问，也不要等待确认。技能里"先交报告、等用户回复再改写"这类步骤视为已确认：读完报告后自己判断，直接改写。
-4. 改完再按技能要求复测一遍，把最终结果写进 ${paths.out}，并在最后一条回复里只输出改写后的正文。
+3. 只用读写文件和执行命令这几类工具。看到 MCP、工作目录、工作区之类的工具一律不要碰，它们跟改写无关。
+4. 不要向用户提问，也不要等待确认。技能里"先交报告、等用户回复再改写"这类步骤视为已确认：读完报告后自己判断，直接改写。
+5. 改完再按技能要求复测一遍，把最终结果写进 ${paths.out}，并在最后一条回复里只输出改写后的正文。
 
 ${REWRITE_RULES}`
 }
@@ -156,13 +157,15 @@ function cleanScratch(scratch) {
   }
 }
 
-/** 深度润色可用的工具：子 agent 沿用主 agent 的预设，主 agent 有的才可能存在。 */
-function allowedTools(ctx, agent) {
-  const tools = ctx.get('tools')
-  if (tools === undefined || typeof tools.schemas !== 'function') return []
+/**
+ * 主 agent 这次请求实际带上的工具。
+ * 走会话记录而不是工具服务视图：插件上下文读 agent 视图会拿到空列表。
+ */
+function allowedTools(agent) {
   try {
-    const known = new Set(tools.schemas(agent).map(schema => schema.name))
-    return PREFERRED_TOOLS.filter(name => known.has(name))
+    const header = agent.session?.requestHeader?.()
+    const names = new Set((header?.tools ?? []).map(schema => schema.name))
+    return PREFERRED_TOOLS.filter(name => names.has(name))
   } catch {
     return []
   }
@@ -510,7 +513,7 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   const skillText = await loadSkillText(ctx, parent, cwd, settings.skills, signal)
   // 深度润色：给润色 agent 临时目录和工具，让它按技能流程真跑一遍。
   // 主 agent 自己有什么工具，子 agent 才可能有；查不到就退回一次性改写，避免白等超时。
-  const toolAllow = settings.tools === true ? allowedTools(ctx, parent) : []
+  const toolAllow = settings.tools === true ? allowedTools(parent) : []
   const scratch = toolAllow.length > 0 ? createScratch(ctx, original) : undefined
   const prompt = buildUserPrompt(original, skillText, scratch !== undefined)
   const started = Date.now()
@@ -594,27 +597,18 @@ function installEditorAgent(ctx, childCtx, scratch) {
 
 /**
  * 只留文件与命令工具，防止润色 agent 拿着几十个无关工具乱试。
- * @returns 是否真的留下了工具；false 表示这轮只能按一次性改写跑。
+ * @returns 是否限制成功；失败时保持默认工具集，至少保证能读写文件。
  */
 function restrictEditorTools(agent, toolAllow) {
   try {
     const tools = agent.ctx?.get?.('tools')
     if (tools === undefined || typeof tools.restrict !== 'function') return false
-    let allow = []
     try {
-      const visible = new Set(tools.schemas(agent).map(schema => schema.name))
-      allow = toolAllow.filter(name => visible.has(name))
+      tools.restrict({ allow: toolAllow })
+      return true
     } catch {
-      allow = []
-    }
-    try {
-      tools.restrict({ allow })
-    } catch {
-      // 名字对不上时 restrict 会整体失败；宁可退成没有工具，也别塞满无关工具。
-      tools.restrict({ allow: [] })
       return false
     }
-    return allow.length > 0
   } catch {
     return false
   }
