@@ -156,20 +156,12 @@ function cleanScratch(scratch) {
   }
 }
 
-/** 深度润色可用的工具：只保留当前环境真实注册过的，避免 restrict 报错。 */
-function allowedTools(ctx) {
+/** 深度润色可用的工具：子 agent 沿用主 agent 的预设，主 agent 有的才可能存在。 */
+function allowedTools(ctx, agent) {
   const tools = ctx.get('tools')
   if (tools === undefined || typeof tools.schemas !== 'function') return []
   try {
-    // 工具可能注册在全局，也可能注册在某个 agent 作用域，两种视图都查一次。
-    const known = new Set(tools.schemas().map(schema => schema.name))
-    for (const agent of ctx.get('agents')?.list() ?? []) {
-      try {
-        for (const schema of tools.schemas(agent)) known.add(schema.name)
-      } catch {
-        // 单个 agent 的视图拿不到不影响其它来源。
-      }
-    }
+    const known = new Set(tools.schemas(agent).map(schema => schema.name))
     return PREFERRED_TOOLS.filter(name => known.has(name))
   } catch {
     return []
@@ -517,8 +509,8 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   const cwd = cwdOf(ctx, parent)
   const skillText = await loadSkillText(ctx, parent, cwd, settings.skills, signal)
   // 深度润色：给润色 agent 临时目录和工具，让它按技能流程真跑一遍。
-  // 环境里没有可用工具时退回一次性改写，避免白等超时。
-  const toolAllow = settings.tools === true ? allowedTools(ctx) : []
+  // 主 agent 自己有什么工具，子 agent 才可能有；查不到就退回一次性改写，避免白等超时。
+  const toolAllow = settings.tools === true ? allowedTools(ctx, parent) : []
   const scratch = toolAllow.length > 0 ? createScratch(ctx, original) : undefined
   const prompt = buildUserPrompt(original, skillText, scratch !== undefined)
   const started = Date.now()
@@ -538,17 +530,20 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   runtime.sessions.set(options.sessionId, started)
 
   let handle
+  const mode = { deep: false }
   try {
     const creation = agents.create({
       sessionId: childId,
       meta: {
         ...(cwd === undefined && scratch === undefined ? {} : { cwd: scratch?.directory ?? cwd }),
         ...(typeof header?.id === 'string' ? { parentSession: header.id } : {}),
+        // 子 agent 沿用主 agent 的预设，否则拿不到 read、bash 这些预设层工具。
+        ...(typeof header?.agentPreset === 'string' ? { agentPreset: header.agentPreset } : {}),
         origin: 'subagent',
         delegationDepth: depth,
       },
       agentOptions: { provider: options.provider, model: options.model },
-      setup: (childCtx) => { installEditorAgent(ctx, childCtx, scratch, toolAllow) },
+      setup: (childCtx, agent) => { mode.deep = installEditorAgent(ctx, childCtx, agent, scratch, toolAllow) },
       signal: deadline.signal,
     })
     try {
@@ -562,7 +557,7 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
     const result = await runChildTurn(child, prompt, deadline.signal)
     // 深度润色优先用 agent 写下的结果文件，比它在回复里说的话可靠。
     const text = readScratchOutput(scratch) ?? result?.text
-    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0, deep: scratch !== undefined }
+    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0, deep: mode.deep }
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
@@ -573,32 +568,49 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   }
 }
 
-/** 给润色 agent 装配运行环境；有临时目录时允许它用工具跑技能脚本。 */
-function installEditorAgent(ctx, childCtx, scratch, toolAllow) {
+/** 给润色 agent 装配运行环境；真的拿到工具才走深度提示词。 */
+function installEditorAgent(ctx, childCtx, agent, scratch, toolAllow) {
   try {
+    const tools = childCtx.get('tools')
+    // 子 agent 沿用了主 agent 的预设，但它的视图里未必有这些文件名；只允许它真能看到的。
+    let allow = []
+    if (scratch !== undefined && tools !== undefined && typeof tools.schemas === 'function') {
+      try {
+        const visible = new Set(tools.schemas(agent).map(schema => schema.name))
+        allow = toolAllow.filter(name => visible.has(name))
+      } catch {
+        allow = []
+      }
+    }
+    const deep = scratch !== undefined && allow.length > 0
     // 完整提示词：替换掉宿主编排的全部提示词段落。
     childCtx.systemPrompt.section({
       name: 'ai-deflavor:editor',
       order: 0,
-      text: scratch === undefined ? SYSTEM_PROMPT : toolSystemPrompt(scratch),
+      text: deep ? toolSystemPrompt(scratch) : SYSTEM_PROMPT,
       complete: true,
       interpolate: false,
     })
     // 不要 AGENTS.md、时间等运行时上下文，保持输入干净。
     childCtx.systemPrompt.suppressRuntimeContext()
-    // 深度润色放开几个文件/命令工具，其余情况工具全部关掉。
-    childCtx.tools.restrict({ allow: scratch === undefined ? [] : toolAllow })
+    if (tools === undefined || typeof tools.restrict !== 'function') return false
+    try {
+      tools.restrict({ allow: deep ? allow : [] })
+    } catch {
+      // 名字对不上时 restrict 会整体失败；宁可退成没有工具，也别塞满无关工具。
+      tools.restrict({ allow: [] })
+    }
+    return deep
   } catch (error) {
     ctx.logger.warn(`[ai-deflavor] 配置润色 agent 失败：${error instanceof Error ? error.message : String(error)}`)
+    return false
   }
 }
 
-/** 一次模型调用的 token 数：只算新读入和生成。缓存命中的提示词每次都是同一批，算进来只会让数字虚高。 */
+/** 一次模型调用生成的 token 数。输入里大半是技能说明和工具定义，不是这次润色真的写了多少。 */
 function tokenCount(usage) {
   if (usage === undefined || usage === null) return 0
-  const input = Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
-  const output = Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
-  return input + output
+  return Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
 }
 
 /** 驱动润色 agent 完成一轮，返回改写文本和这轮消耗的 token；只有完整结束的一轮才接受。 */

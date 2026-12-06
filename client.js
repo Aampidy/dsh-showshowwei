@@ -51,8 +51,8 @@ window.__ModuleLoader__.load({
       tag: '已润色',
       tagTime: '已润色 {seconds} 秒',
       tagTokens: '{tokens} tokens',
-      tagTitle: '这条回答由润色 agent 改写后写入对话；tokens 只算新读入和生成。',
-      tagTitleDeep: '这条回答由润色 agent 按技能完整执行后改写；tokens 只算新读入和生成。',
+      tagTitle: '这条回答由润色 agent 改写后写入对话；tokens 只算生成的字数，输入里的技能说明不计入。',
+      tagTitleDeep: '这条回答由润色 agent 按技能完整执行后改写；tokens 只算生成的字数，输入里的技能说明和工具定义不计入。',
       polishing: '正在润色回答…',
       polishingTime: '正在润色回答，已 {seconds} 秒…',
     }
