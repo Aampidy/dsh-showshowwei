@@ -533,7 +533,6 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   runtime.sessions.set(options.sessionId, started)
 
   let handle
-  const mode = { deep: false }
   try {
     const creation = agents.create({
       sessionId: childId,
@@ -562,11 +561,11 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
     }
     const child = handle.agent
     // 预设的工具要等创建完才注册齐，所以限制放在这里，而不是 setup 里。
-    mode.deep = scratch === undefined ? false : restrictEditorTools(child, toolAllow)
+    const deep = scratch !== undefined && restrictEditorTools(child, toolAllow)
     const result = await runChildTurn(child, prompt, deadline.signal)
     // 深度润色优先用 agent 写下的结果文件，比它在回复里说的话可靠。
     const text = readScratchOutput(scratch) ?? result?.text
-    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0, deep: mode.deep }
+    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0, deep }
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
@@ -625,12 +624,8 @@ function restrictEditorTools(agent, toolAllow) {
   try {
     const tools = agent.ctx?.get?.('tools')
     if (tools === undefined || typeof tools.restrict !== 'function') return false
-    try {
-      tools.restrict({ allow: toolAllow })
-      return true
-    } catch {
-      return false
-    }
+    tools.restrict({ allow: toolAllow })
+    return true
   } catch {
     return false
   }
