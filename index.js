@@ -72,7 +72,7 @@ function toolSystemPrompt(paths) {
   return `你是一名中文文字编辑，要像真人使用这份技能那样，完整地把 AI 助手的回答润色一遍。
 
 工作方式：
-1. 原文在 ${paths.draft}，最终改写写进 ${paths.out}。
+1. 原文在 ${paths.draft}，最终改写写进 ${paths.out}；同样的原文也贴在用户消息里，文件读不到时直接改消息里的那份。
 2. 技能说明里要求跑的脚本（技能目录里有 scripts/）、要读的规则和参考资料，都要真的执行；命令用 bash 或 pwsh 跑，路径用技能给的绝对路径。
 3. 不要向用户提问，也不要等待确认。技能里"先交报告、等用户回复再改写"这类步骤视为已确认：读完报告后自己判断，直接改写。
 4. 改完再按技能要求复测一遍，把最终结果写进 ${paths.out}，并在最后一条回复里只输出改写后的正文。
@@ -161,7 +161,15 @@ function allowedTools(ctx) {
   const tools = ctx.get('tools')
   if (tools === undefined || typeof tools.schemas !== 'function') return []
   try {
+    // 工具可能注册在全局，也可能注册在某个 agent 作用域，两种视图都查一次。
     const known = new Set(tools.schemas().map(schema => schema.name))
+    for (const agent of ctx.get('agents')?.list() ?? []) {
+      try {
+        for (const schema of tools.schemas(agent)) known.add(schema.name)
+      } catch {
+        // 单个 agent 的视图拿不到不影响其它来源。
+      }
+    }
     return PREFERRED_TOOLS.filter(name => known.has(name))
   } catch {
     return []
@@ -192,6 +200,7 @@ function createMarks(ctx) {
         id: entry.id,
         ...(Number.isFinite(entry.ms) ? { ms: entry.ms } : {}),
         ...(Number.isFinite(entry.tokens) ? { tokens: entry.tokens } : {}),
+        ...(entry.deep === true ? { deep: true } : {}),
       })
     }
   } catch {
@@ -213,10 +222,10 @@ function createMarks(ctx) {
   }
 
   return {
-    /** 记下这次润色的结果、耗时和 token，等回答落进会话日志后换成消息 id。 */
-    expect(sessionId, text, durationMs, tokens) {
+    /** 记下这次润色的结果、耗时、token 和模式，等回答落进会话日志后换成消息 id。 */
+    expect(sessionId, text, durationMs, tokens, deep) {
       const list = pending.get(sessionId) ?? []
-      list.push({ text, durationMs, tokens })
+      list.push({ text, durationMs, tokens, deep })
       if (list.length > 4) list.shift()
       pending.set(sessionId, list)
     },
@@ -234,6 +243,7 @@ function createMarks(ctx) {
         id: messageId,
         ...(Number.isFinite(matched.durationMs) ? { ms: matched.durationMs } : {}),
         ...(Number.isFinite(matched.tokens) ? { tokens: matched.tokens } : {}),
+        ...(matched.deep === true ? { deep: true } : {}),
       })
       while (entries.length > MAX_MARKS) known.delete(entries.shift().id)
       save()
@@ -384,8 +394,8 @@ function wrapFinalAnswer(ctx, settings, marks, runtime, options, inner) {
       })
       const accepted = polished === undefined ? undefined : acceptableRewrite(original, polished.text)
       if (accepted !== undefined) {
-        // 先登记这次改写、耗时和 token，等回答写进会话日志后客户端就能打上标签。
-        marks.expect(options.sessionId, accepted, polished.durationMs, polished.tokens)
+        // 先登记这次改写、耗时、token 和模式，等回答写进会话日志后客户端就能打上标签。
+        marks.expect(options.sessionId, accepted, polished.durationMs, polished.tokens, polished.deep)
         const index = heldIndexes.size > 0 ? Math.min(...heldIndexes) : 0
         yield { type: 'block-start', index, blockType: 'text' }
         yield { type: 'text-delta', index, text: accepted }
@@ -552,7 +562,7 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
     const result = await runChildTurn(child, prompt, deadline.signal)
     // 深度润色优先用 agent 写下的结果文件，比它在回复里说的话可靠。
     const text = readScratchOutput(scratch) ?? result?.text
-    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0 }
+    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0, deep: scratch !== undefined }
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
@@ -583,10 +593,9 @@ function installEditorAgent(ctx, childCtx, scratch, toolAllow) {
   }
 }
 
-/** 一次模型调用的 token 总数；totalTokens 缺失时用输入加输出。 */
+/** 一次模型调用的 token 数：只算新读入和生成。缓存命中的提示词每次都是同一批，算进来只会让数字虚高。 */
 function tokenCount(usage) {
   if (usage === undefined || usage === null) return 0
-  if (Number.isFinite(usage.totalTokens)) return usage.totalTokens
   const input = Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
   const output = Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
   return input + output

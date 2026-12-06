@@ -51,7 +51,8 @@ window.__ModuleLoader__.load({
       tag: '已润色',
       tagTime: '已润色 {seconds} 秒',
       tagTokens: '{tokens} tokens',
-      tagTitle: '这条回答由润色 agent 改写后写入对话',
+      tagTitle: '这条回答由润色 agent 改写后写入对话；tokens 只算新读入和生成。',
+      tagTitleDeep: '这条回答由润色 agent 按技能完整执行后改写；tokens 只算新读入和生成。',
       polishing: '正在润色回答…',
       polishingTime: '正在润色回答，已 {seconds} 秒…',
     }
@@ -88,7 +89,8 @@ window.__ModuleLoader__.load({
       tag: 'Polished',
       tagTime: 'Polished {seconds}s',
       tagTokens: '{tokens} tokens',
-      tagTitle: 'This answer was rewritten by the polishing agent.',
+      tagTitle: 'This answer was rewritten by the polishing agent; tokens count only new input and output.',
+      tagTitleDeep: 'This answer was rewritten by the polishing agent running the skill end to end; tokens count only new input and output.',
       polishing: 'Polishing the answer…',
       polishingTime: 'Polishing the answer, {seconds}s…',
     }
@@ -172,6 +174,7 @@ window.__ModuleLoader__.load({
               marks.set(item.id, {
                 ...(Number.isFinite(item.ms) ? { ms: item.ms } : {}),
                 ...(Number.isFinite(item.tokens) ? { tokens: item.tokens } : {}),
+                ...(item.deep === true ? { deep: true } : {}),
               })
             }
           }
@@ -258,7 +261,8 @@ window.__ModuleLoader__.load({
       if (Number.isFinite(polished.ms)) parts.push(t('tagTime', { seconds: (polished.ms / 1000).toFixed(1) }))
       if (Number.isFinite(polished.tokens)) parts.push(t('tagTokens', { tokens: formatTokens(polished.tokens) }))
       const label = parts.length === 0 ? t('tag') : parts.join(' · ')
-      return h('span', { style: TAG_STYLE, title: t('tagTitle') }, label)
+      const title = polished.deep === true ? t('tagTitleDeep') : t('tagTitle')
+      return h('span', { style: TAG_STYLE, title }, label)
     }
 
     /** 润色提示条：在输入框上方居中，不贴着窗口左边。 */
