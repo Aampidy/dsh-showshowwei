@@ -578,25 +578,25 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
 }
 
 /**
- * 把子 agent 挂到预设上。
- * 不挂的话它只有全局工具，read、bash 这些一个都没有，深度润色根本跑不起来。
+ * 把子 agent 挂到主 agent 正在用的预设上。
+ * 不挂的话它只有全局工具，read、pwsh 这些一个都没有，深度润色跑不起来。
+ * 官方流程是先 resolve 出规范 id 再在 setup 里 mount；composeFrom 找不到父版本时会静默返回。
  */
-function mountPreset(ctx, childCtx, parent) {
+async function mountPreset(ctx, childCtx, parent) {
   const presets = ctx.get('agentPresets')
-  if (presets === undefined) return undefined
+  if (presets === undefined || typeof presets.mount !== 'function') return
   try {
-    // 与父 agent 用同一个预设版本，工具集才对得上。
-    if (typeof presets.composeFrom === 'function' && parent.ctx !== undefined) {
-      return presets.composeFrom(childCtx, parent.ctx)
-    }
-    if (typeof presets.mount === 'function') return presets.mount(childCtx)
-  } catch {
-    return undefined
+    const recorded = typeof presets.presetForSession === 'function' ? presets.presetForSession(parent.session) : undefined
+    const wanted = typeof recorded === 'string' && recorded !== '' ? recorded : parent.session?.header?.agentPreset
+    const resolved = await presets.resolve(typeof wanted === 'string' && wanted !== '' ? wanted : undefined)
+    await presets.mount(childCtx, resolved.id)
+  } catch (error) {
+    ctx.logger.warn(`[ai-deflavor] 挂载预设失败：${error instanceof Error ? error.message : String(error)}`)
   }
-  return undefined
 }
 
-/** setup 阶段只装提示词；工具要等 agent 建好、预设注册齐了才能限制。 */function installEditorAgent(ctx, childCtx, scratch) {
+/** setup 阶段只装提示词；工具要等 agent 建好、预设注册齐了才能限制。 */
+function installEditorAgent(ctx, childCtx, scratch) {
   try {
     // 完整提示词：替换掉宿主编排的全部提示词段落。
     childCtx.systemPrompt.section({
