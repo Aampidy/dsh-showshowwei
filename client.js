@@ -16,6 +16,8 @@ window.__ModuleLoader__.load({
     const STATE_URL = '/ai-deflavor/state'
     /** 与 Host 约定的润色标记接口。 */
     const MARKS_URL = '/ai-deflavor/marks'
+    /** 与 Host 约定的润色进度接口。 */
+    const POLISHING_URL = '/ai-deflavor/polishing'
 
     const zh = {
       summary: '回答显示前，交给独立的润色 agent 去掉 AI 腔调。',
@@ -50,6 +52,8 @@ window.__ModuleLoader__.load({
       tagTime: '已润色 {seconds} 秒',
       tagTokens: '{tokens} tokens',
       tagTitle: '这条回答由润色 agent 改写后写入对话',
+      polishing: '正在润色回答…',
+      polishingTime: '正在润色回答，已 {seconds} 秒…',
     }
 
     const en = {
@@ -85,6 +89,8 @@ window.__ModuleLoader__.load({
       tagTime: 'Polished {seconds}s',
       tagTokens: '{tokens} tokens',
       tagTitle: 'This answer was rewritten by the polishing agent.',
+      polishing: 'Polishing the answer…',
+      polishingTime: 'Polishing the answer, {seconds}s…',
     }
 
     /** 技能来源对应的文案键。 */
@@ -177,6 +183,27 @@ window.__ModuleLoader__.load({
       return marksPending
     }
 
+    /** 正在润色的会话：键是会话 id，值是该次润色的开始时间。 */
+    let polishingPending
+    async function loadPolishing() {
+      if (polishingPending === undefined) {
+        polishingPending = (async () => {
+          const response = await fetch(POLISHING_URL, { headers: { accept: 'application/json' } })
+          const body = await response.json().catch(() => null)
+          if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
+          const sessions = new Map()
+          for (const item of Array.isArray(body?.sessions) ? body.sessions : []) {
+            if (item !== null && typeof item === 'object' && typeof item.id === 'string') {
+              sessions.set(item.id, Number.isFinite(item.startedAt) ? item.startedAt : undefined)
+            }
+          }
+          return sessions
+        })()
+        polishingPending.then(() => { polishingPending = undefined }, () => { polishingPending = undefined })
+      }
+      return polishingPending
+    }
+
     /** 已润色回答的标签样式：贴在操作栏最右边。 */
     const TAG_STYLE = {
       order: 9999,
@@ -232,6 +259,63 @@ window.__ModuleLoader__.load({
       if (Number.isFinite(polished.tokens)) parts.push(t('tagTokens', { tokens: formatTokens(polished.tokens) }))
       const label = parts.length === 0 ? t('tag') : parts.join(' · ')
       return h('span', { style: TAG_STYLE, title: t('tagTitle') }, label)
+    }
+
+    /** 润色提示条：安静地待在输入框上方。 */
+    const NOTICE_STYLE = {
+      display: 'flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '2px 4px',
+      color: 'var(--dsw-alias-label-secondary)',
+      fontSize: '12px',
+      lineHeight: '18px',
+    }
+
+    const DOT_STYLE = {
+      width: '6px',
+      height: '6px',
+      borderRadius: '50%',
+      flex: 'none',
+      background: 'var(--dsw-alias-brand-primary)',
+      animation: 'adz-pulse 1.2s ease-in-out infinite',
+    }
+
+    /** 润色进行中的提示：秒数每秒递增，回答迟迟不出来时也能看出是在改写。 */
+    function PolishingNotice(props) {
+      const t = translate(props.t)
+      const sessionId = props.sessionId
+      // null 表示这个会话没在润色；undefined 表示在润色但拿不到开始时间。
+      const [startedAt, setStartedAt] = React.useState(null)
+      const [now, setNow] = React.useState(0)
+      React.useEffect(() => {
+        if (typeof sessionId !== 'string' || sessionId === '') return undefined
+        let active = true
+        let timer
+        const tick = async () => {
+          try {
+            const sessions = await loadPolishing()
+            if (!active) return
+            setStartedAt(sessions.has(sessionId) ? sessions.get(sessionId) : null)
+            setNow(Date.now())
+          } catch {
+            if (active) setStartedAt(null)
+          }
+          if (active) timer = setTimeout(() => { void tick() }, 1000)
+        }
+        void tick()
+        return () => {
+          active = false
+          if (timer !== undefined) clearTimeout(timer)
+        }
+      }, [sessionId])
+      if (startedAt === null) return null
+      const seconds = Number.isFinite(startedAt) && now > 0 ? Math.max(0, Math.round((now - startedAt) / 1000)) : undefined
+      const text = seconds === undefined ? t('polishing') : t('polishingTime', { seconds })
+      return h('div', { style: NOTICE_STYLE, role: 'status' },
+        h('style', null, '@keyframes adz-pulse { 0%,100% { opacity:.25 } 50% { opacity:1 } }'),
+        h('span', { style: DOT_STYLE }),
+        h('span', null, text))
     }
 
     /** 行配置页组件：本地草稿 + 一次保存。 */
@@ -441,6 +525,12 @@ window.__ModuleLoader__.load({
           id: 'ai-deflavor',
           order: 5,
         }, props => h(PolishedTag, { ...props, t: translateText })))
+        // 润色期间在输入框上方给一句提示，避免看起来像断连。
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock',
+          id: 'ai-deflavor',
+          order: 10,
+        }, props => h(PolishingNotice, { ...props, t: translateText })))
       },
     }
   },

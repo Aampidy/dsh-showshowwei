@@ -22,6 +22,8 @@ export const inject = ['llm', 'agents']
 const STATE_PATH = '/ai-deflavor/state'
 /** 润色标记接口：返回被润色过的消息 id。 */
 const MARKS_PATH = '/ai-deflavor/marks'
+/** 润色进度接口：返回正在润色的会话，界面据此显示提示。 */
+const POLISHING_PATH = '/ai-deflavor/polishing'
 /** 跨重启保存的润色标记文件名，放在 dsh 主目录下。 */
 const MARKS_FILE = 'ai-deflavor-marks.json'
 /** 最多保留多少条标记，避免文件无限增长。 */
@@ -290,7 +292,7 @@ function collectText(chunks) {
 }
 
 /** 判断一次请求是否是需要润色的主 agent 最终回答。 */
-function shouldIntercept(ctx, settings, options, polishing) {
+function shouldIntercept(ctx, settings, options, runtime) {
   if (!settings.enabled) return false
   if (options === null || typeof options !== 'object') return false
   const sessionId = options.sessionId
@@ -298,7 +300,7 @@ function shouldIntercept(ctx, settings, options, polishing) {
   // 标题生成、压缩摘要等内部调用都带 purpose，agent loop 构造的请求不带。
   if (options.purpose !== undefined) return false
   // 正在润色的子会话不能再进入润色流程。
-  if (polishing.has(sessionId)) return false
+  if (runtime.children.has(sessionId)) return false
   const agents = ctx.get('agents')
   const agent = agents === undefined ? undefined : agents.get(sessionId)
   if (agent === undefined) return false
@@ -312,11 +314,11 @@ function shouldIntercept(ctx, settings, options, polishing) {
  * @param ctx 插件上下文。
  * @param settings 当前配置。
  * @param marks 润色标记记录。
- * @param polishing 正在润色的子会话 id 集合。
+ * @param runtime 正在润色的子会话集合与各会话的开始时间。
  * @param options 模型请求。
  * @param inner 下游流。
  */
-function wrapFinalAnswer(ctx, settings, marks, polishing, options, inner) {
+function wrapFinalAnswer(ctx, settings, marks, runtime, options, inner) {
   return (async function* generate() {
     const held = []
     const heldIndexes = new Set()
@@ -376,7 +378,7 @@ function wrapFinalAnswer(ctx, settings, marks, polishing, options, inner) {
     const original = collectText(held)
     const isFinalAnswer = holding && finishChunk.reason?.kind === 'stop' && original.trim() !== ''
     if (isFinalAnswer && original.length <= MAX_ANSWER_CHARS && proseLength(original) >= MIN_PROSE_CHARS) {
-      const polished = await polishAnswer(ctx, settings, polishing, options, original).catch((error) => {
+      const polished = await polishAnswer(ctx, settings, runtime, options, original).catch((error) => {
         ctx.logger.warn(`[ai-deflavor] 润色失败，保留原文：${error instanceof Error ? error.message : String(error)}`)
         return undefined
       })
@@ -494,7 +496,7 @@ async function loadSkillText(ctx, agent, cwd, names, signal) {
  * 对一段最终回答执行一次独立的润色 agent 调用。
  * @returns `{ text, durationMs, tokens }`，失败返回 undefined。
  */
-async function polishAnswer(ctx, settings, polishing, options, original) {
+async function polishAnswer(ctx, settings, runtime, options, original) {
   const agents = ctx.get('agents')
   if (agents === undefined || typeof options.provider !== 'string' || typeof options.model !== 'string') return undefined
   const parent = agents.get(options.sessionId)
@@ -521,7 +523,9 @@ async function polishAnswer(ctx, settings, polishing, options, original) {
   const depth = Number.isSafeInteger(header?.delegationDepth) ? header.delegationDepth + 1 : 1
 
   // 子 agent 的请求同样经过 llm/stream：先把 id 标记出来，避免递归润色。
-  polishing.add(childId)
+  runtime.children.add(childId)
+  // 同时记下这个会话在润色，界面据此显示提示。
+  runtime.sessions.set(options.sessionId, started)
 
   let handle
   try {
@@ -552,7 +556,8 @@ async function polishAnswer(ctx, settings, polishing, options, original) {
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
-    polishing.delete(childId)
+    runtime.children.delete(childId)
+    runtime.sessions.delete(options.sessionId)
     if (handle !== undefined) await handle.dispose().catch(() => {})
     cleanScratch(scratch)
   }
@@ -776,6 +781,22 @@ function handleMarks(ctx, marks, req, res) {
   sendJson(res, 200, { messages: marks.list() })
 }
 
+/** 润色进度接口：返回正在润色的会话和开始时间，界面据此显示提示。 */
+function handlePolishing(ctx, runtime, req, res) {
+  const rejection = ctx.get('connection')?.requestRejection(req)
+  if (rejection !== undefined) {
+    res.statusCode = rejection
+    res.end()
+    return
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('allow', 'GET, HEAD')
+    sendJson(res, 405, { message: '只支持 GET' })
+    return
+  }
+  sendJson(res, 200, { sessions: [...runtime.sessions].map(([id, startedAt]) => ({ id, startedAt })) })
+}
+
 /**
  * 安装插件：注册最终回答拦截和配置接口。
  * @param ctx 插件上下文。
@@ -783,17 +804,18 @@ function handleMarks(ctx, marks, req, res) {
  */
 export function apply(ctx, config) {
   const settings = normalizeSettings(config)
-  const polishing = new Set()
+  // children 记录润色子会话，防止递归；sessions 记录哪个主会话正在润色，供界面提示。
+  const runtime = { children: new Set(), sessions: new Map() }
   const marks = createMarks(ctx)
 
   ctx.effect(() => ctx.on('llm/stream', (options, next) => {
     let intercept = false
     try {
-      intercept = shouldIntercept(ctx, settings, options, polishing)
+      intercept = shouldIntercept(ctx, settings, options, runtime)
     } catch (error) {
       ctx.logger.warn(`[ai-deflavor] 判断是否润色失败：${error instanceof Error ? error.message : String(error)}`)
     }
-    return intercept ? wrapFinalAnswer(ctx, settings, marks, polishing, options, next()) : next()
+    return intercept ? wrapFinalAnswer(ctx, settings, marks, runtime, options, next()) : next()
   }), 'ai-deflavor: 拦截最终回答')
 
   // 润色结果落进会话日志后，把消息 id 记下来供界面打标签。
@@ -816,5 +838,10 @@ export function apply(ctx, config) {
       path: MARKS_PATH,
       handler: (req, res) => handleMarks(ctx, marks, req, res),
     }), `ai-deflavor: GET ${MARKS_PATH}`)
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: POLISHING_PATH,
+      handler: (req, res) => handlePolishing(ctx, runtime, req, res),
+    }), `ai-deflavor: GET ${POLISHING_PATH}`)
   })
 }
