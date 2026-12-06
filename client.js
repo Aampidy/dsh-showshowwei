@@ -51,8 +51,8 @@ window.__ModuleLoader__.load({
       tag: '已润色',
       tagTime: '已润色 {seconds} 秒',
       tagTokens: '{tokens} tokens',
-      tagTitle: '这条回答由润色 agent 改写后写入对话；tokens 只算生成的字数，输入里的技能说明不计入。',
-      tagTitleDeep: '这条回答由润色 agent 按技能完整执行后改写；tokens 只算生成的字数，输入里的技能说明和工具定义不计入。',
+      tagTitle: '快速改写：没拿到文件工具，只按规则改了一遍；tokens 只算生成。',
+      tagTitleDeep: '按技能完整执行：读了原文、跑了技能脚本；tokens 只算生成。',
       polishing: '正在润色回答…',
       polishingTime: '正在润色回答，已 {seconds} 秒…',
     }
@@ -89,8 +89,8 @@ window.__ModuleLoader__.load({
       tag: 'Polished',
       tagTime: 'Polished {seconds}s',
       tagTokens: '{tokens} tokens',
-      tagTitle: 'This answer was rewritten by the polishing agent; tokens count only new input and output.',
-      tagTitleDeep: 'This answer was rewritten by the polishing agent running the skill end to end; tokens count only new input and output.',
+      tagTitle: 'Quick rewrite: no file tools were available, so rules only; tokens count generated output.',
+      tagTitleDeep: 'Full skill run: the agent read the draft and ran the skill scripts; tokens count generated output.',
       polishing: 'Polishing the answer…',
       polishingTime: 'Polishing the answer, {seconds}s…',
     }
