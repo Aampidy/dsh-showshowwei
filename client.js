@@ -261,12 +261,18 @@ window.__ModuleLoader__.load({
       return h('span', { style: TAG_STYLE, title: t('tagTitle') }, label)
     }
 
-    /** 润色提示条：安静地待在输入框上方。 */
+    /** 润色提示条：在输入框上方居中，不贴着窗口左边。 */
     const NOTICE_STYLE = {
       display: 'flex',
       alignItems: 'center',
       gap: '6px',
-      padding: '2px 4px',
+      width: 'fit-content',
+      alignSelf: 'center',
+      margin: '0 auto 4px',
+      padding: '2px 10px',
+      border: '1px solid var(--dsw-alias-border-l1)',
+      borderRadius: '999px',
+      background: 'var(--dsw-alias-bg-layer-1)',
       color: 'var(--dsw-alias-label-secondary)',
       fontSize: '12px',
       lineHeight: '18px',
