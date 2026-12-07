@@ -87,11 +87,10 @@ function buildUserPrompt(answer, skillText, deep) {
   if (skillText.length > 0) {
     parts.push('先按下面的技能说明处理。技能说明与系统要求冲突时，以技能说明为准：', '', skillText, '')
   }
-  if (deep) {
-    parts.push('下面是需要改写的助手回答。需要临时文件时自己创建，不要改动机器上的其它文件；只输出改写后的正文。', '', '<<<<<<< 回答原文开始', answer, '>>>>>>> 回答原文结束')
-  } else {
-    parts.push('下面是需要改写的助手回答，只输出改写后的正文：', '', '<<<<<<< 回答原文开始', answer, '>>>>>>> 回答原文结束')
-  }
+  const instruction = deep
+    ? '下面是需要改写的助手回答。需要临时文件时自己创建，不要改动机器上的其它文件；'
+    : '下面是需要改写的助手回答，'
+  parts.push(instruction + '只输出改写后的正文：', '', '<<<<<<< 回答原文开始', answer, '>>>>>>> 回答原文结束')
   return parts.join('\n')
 }
 
@@ -563,9 +562,11 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
     // 预设的工具要等创建完才注册齐，所以限制放在这里，而不是 setup 里。
     const deep = scratch !== undefined && restrictEditorTools(child, toolAllow)
     const result = await runChildTurn(child, prompt, deadline.signal)
+    // 未正常结束的回合可能留下半成品，不能读取结果文件。
+    if (result === undefined) return undefined
     // 深度润色优先用 agent 写下的结果文件，比它在回复里说的话可靠。
-    const text = readScratchOutput(scratch) ?? result?.text
-    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result?.tokens ?? 0, deep }
+    const text = readScratchOutput(scratch) ?? result.text
+    return text === undefined ? undefined : { text, durationMs: Date.now() - started, tokens: result.tokens, deep }
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
@@ -577,14 +578,22 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
 }
 
 /**
- * 把子 agent 挂到主 agent 正在用的预设上。
- * 不挂的话它只有全局工具，read、pwsh 这些一个都没有，深度润色跑不起来。
- * 官方流程是先 resolve 出规范 id 再在 setup 里 mount；composeFrom 找不到父版本时会静默返回。
+ * 让子 agent 继承父会话正在使用的预设版本。
+ * 旧版 DSH 没有版本继承接口时，按预设名称挂载。
  */
 async function mountPreset(ctx, childCtx, parent) {
   const presets = ctx.get('agentPresets')
-  if (presets === undefined || typeof presets.mount !== 'function') return
+  if (presets === undefined) return
   try {
+    // 继承失败时 composeFrom 会静默返回 undefined，必须回退到按名字挂载。
+    if (typeof presets.composeFrom === 'function' && parent.ctx !== undefined) {
+      try {
+        if (presets.composeFrom(childCtx, parent.ctx) !== undefined) return
+      } catch {
+        // 继承不了就按名字挂载。
+      }
+    }
+    if (typeof presets.mount !== 'function' || typeof presets.resolve !== 'function') return
     const recorded = typeof presets.presetForSession === 'function' ? presets.presetForSession(parent.session) : undefined
     const wanted = typeof recorded === 'string' && recorded !== '' ? recorded : parent.session?.header?.agentPreset
     const resolved = await presets.resolve(typeof wanted === 'string' && wanted !== '' ? wanted : undefined)
