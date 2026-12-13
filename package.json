@@ -1,13 +1,15 @@
 {
-  "name": "@local/ai-deflavor",
+  "name": "dsh-showshowwei",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "回答显示前交给独立润色 agent 去掉 AI 腔调的 DSH 插件",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Aampidy/dsh-showshowwei.git"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

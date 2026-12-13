@@ -38,39 +38,19 @@
 
 ## 安装
 
-插件以本地目录链接进 profile，不走 npm。
+插件发布在 npm，包名 `dsh-showshowwei`。
 
-1. 克隆仓库到任意位置：
+1. 打开侧栏「插件」，在插件页点「添加插件」。
+2. 填 `dsh-showshowwei`，确认安装。装好后默认启用，插件页的「去 AI 味」行上有配置按钮。
+3. 重启桌面应用。桌面版不会热更新 Host 代码；浏览器半边刷新页面即可。
 
-   ```bash
-   git clone https://github.com/Aampidy/dsh-showshowwei.git
-   ```
+也可以从源码本地安装：克隆仓库后，在「添加插件」里选目录：
 
-2. 打开 profile 的 `package.json`，桌面版在 `~/.dsh/profiles/desktop/package.json`。把 `@local/ai-deflavor` 加进 `dsh.profile.bundles` 和 `dependencies`：
+```bash
+git clone https://github.com/Aampidy/dsh-showshowwei.git
+```
 
-   ```json
-   {
-     "dsh": {
-       "profile": {
-         "bundles": [
-           "@deepseek-ai/dsh-base",
-           "@deepseek-ai/dsh-web-app",
-           "@local/ai-deflavor"
-         ]
-       }
-     },
-     "dependencies": {
-       "@local/ai-deflavor": "link:/path/to/dsh-showshowwei"
-     }
-   }
-   ```
-
-   `link:` 后面换成克隆下来的目录。Windows 写成 `link:D:/path/to/dsh-showshowwei`，反斜杠在 JSON 里要转义，正斜杠更省事。
-
-3. 可选：在 profile 的 `cordis.patch.yml` 里加一行，指定默认配置（见下一节）。
-4. 重启桌面应用。
-
-桌面版不会热更新 Host 代码，改完源码要重启。浏览器半边刷新页面即可。
+本插件声明支持 DSH `^0.3.0-rc.1`，更旧的 DSH 会被兼容性检查拒绝。
 
 ## 配置
 
@@ -84,7 +64,7 @@
 
 ```yaml
 - id: ai-deflavor
-  name: "@local/ai-deflavor"
+  name: "dsh-showshowwei"
   config:
     enabled: true
     tools: true

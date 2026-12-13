@@ -1,6 +1,6 @@
 - insert:
     - id: ai-deflavor
-      name: '@local/ai-deflavor'
+      name: 'dsh-showshowwei'
       config:
         enabled: true
         tools: true

@@ -3,7 +3,7 @@
  * 编辑开关和润色技能。页面只通过 /ai-deflavor/state 读写 Host 状态。
  */
 window.__ModuleLoader__.load({
-  id: '@local/ai-deflavor',
+  id: 'dsh-showshowwei',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
     /** 文案命名空间。 */
     const NS = 'ai-deflavor'
     /** 行配置页的键：`<包名>#<补丁行 id>`，必须与 cordis.patch.yml 一致。 */
-    const ROW_KEY = '@local/ai-deflavor#ai-deflavor'
+    const ROW_KEY = 'dsh-showshowwei#ai-deflavor'
     /** 与 Host 配置接口约定的路径。 */
     const STATE_URL = '/ai-deflavor/state'
     /** 与 Host 约定的润色标记接口。 */
