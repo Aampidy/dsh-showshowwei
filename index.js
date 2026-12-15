@@ -776,12 +776,6 @@ function sendJson(res, status, payload) {
 /** 配置接口：GET 读取状态，POST 保存开关和技能选择。 */
 async function handleState(ctx, settings, req, res) {
   try {
-    const rejection = ctx.get('connection')?.requestRejection(req)
-    if (rejection !== undefined) {
-      res.statusCode = rejection
-      res.end()
-      return
-    }
     if (req.method === 'GET' || req.method === 'HEAD') {
       sendJson(res, 200, await buildState(ctx, settings))
       return
@@ -820,13 +814,7 @@ async function handleState(ctx, settings, req, res) {
 }
 
 /** 标记接口：返回被润色过的消息 id，界面据此显示标签。 */
-function handleMarks(ctx, marks, req, res) {
-  const rejection = ctx.get('connection')?.requestRejection(req)
-  if (rejection !== undefined) {
-    res.statusCode = rejection
-    res.end()
-    return
-  }
+function handleMarks(marks, req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('allow', 'GET, HEAD')
     sendJson(res, 405, { message: '只支持 GET' })
@@ -836,13 +824,7 @@ function handleMarks(ctx, marks, req, res) {
 }
 
 /** 润色进度接口：返回正在润色的会话和开始时间，界面据此显示提示。 */
-function handlePolishing(ctx, runtime, req, res) {
-  const rejection = ctx.get('connection')?.requestRejection(req)
-  if (rejection !== undefined) {
-    res.statusCode = rejection
-    res.end()
-    return
-  }
+function handlePolishing(runtime, req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('allow', 'GET, HEAD')
     sendJson(res, 405, { message: '只支持 GET' })
@@ -881,6 +863,7 @@ export function apply(ctx, config) {
   }), 'ai-deflavor: 标记润色过的消息')
 
   // webServer 由其它插件按组合顺序挂载，用 inject 等它可用后再注册路由。
+  // 路由默认要求认证，webServer 会在调用 handler 前完成凭据检查。
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
@@ -890,12 +873,12 @@ export function apply(ctx, config) {
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: MARKS_PATH,
-      handler: (req, res) => handleMarks(ctx, marks, req, res),
+      handler: (req, res) => handleMarks(marks, req, res),
     }), `ai-deflavor: GET ${MARKS_PATH}`)
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: POLISHING_PATH,
-      handler: (req, res) => handlePolishing(ctx, runtime, req, res),
+      handler: (req, res) => handlePolishing(runtime, req, res),
     }), `ai-deflavor: GET ${POLISHING_PATH}`)
   })
 }
