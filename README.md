@@ -54,9 +54,8 @@ git clone https://github.com/Aampidy/dsh-showshowwei.git
 
 ## 配置
 
-侧栏「插件」面板 →「去 AI 味」→ 行 `ai-deflavor` 的配置按钮：
+侧栏「插件」面板 →「去 AI 味」：插件页这一行的开关控制启停，点开配置只调整执行方式和润色技能。
 
-- **启用去 AI 味**：总开关。
 - **按技能完整执行**：给润色 agent 文件读写和命令工具，让它按技能说明跑脚本。默认开启，回答会明显变慢。
 - **润色技能**：最多选 3 个，按顺序塞进提示词。候选来自项目和用户目录下的技能。
 
@@ -66,7 +65,6 @@ git clone https://github.com/Aampidy/dsh-showshowwei.git
 - id: ai-deflavor
   name: "dsh-showshowwei"
   config:
-    enabled: true
     tools: true
     skills:
       - humanizer-zh

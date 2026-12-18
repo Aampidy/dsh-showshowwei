@@ -1,6 +1,6 @@
 /**
  * 去 AI 味插件的浏览器半边：在「插件」面板里本组合包的行上打开配置页，
- * 编辑开关和润色技能。页面只通过 /ai-deflavor/state 读写 Host 状态。
+ * 编辑执行模式和润色技能。页面只通过 /ai-deflavor/state 读写 Host 状态。
  */
 window.__ModuleLoader__.load({
   id: 'dsh-showshowwei',
@@ -21,8 +21,6 @@ window.__ModuleLoader__.load({
 
     const zh = {
       summary: '回答显示前，交给独立的润色 agent 去掉 AI 腔调。',
-      enabled: '启用去 AI 味',
-      enabledHint: '开启后，每个最终回答会先被改写，再写入对话日志；原文不会出现在界面上。',
       skills: '润色技能',
       skillsHint: '技能说明会交给润色 agent，最多使用前 {max} 个。候选来自 .dsh/skills、~/.dsh/skills 和已安装的技能包。',
       tools: '按技能完整执行',
@@ -59,8 +57,6 @@ window.__ModuleLoader__.load({
 
     const en = {
       summary: 'Give every answer to an independent polishing agent before it is shown.',
-      enabled: 'Enable AI-flavor removal',
-      enabledHint: 'Each final answer is rewritten before it reaches the conversation log; the original text never appears in the UI.',
       skills: 'Polishing skills',
       skillsHint: 'Skill instructions are passed to the polishing agent; at most the first {max} are used. Candidates come from .dsh/skills, ~/.dsh/skills, and installed skill packages.',
       tools: 'Run the skill fully',
@@ -339,7 +335,6 @@ window.__ModuleLoader__.load({
       const applyData = React.useCallback((data) => {
         setState({ status: 'ready', data, error: null })
         setDraft({
-          enabled: data.enabled === true,
           skills: Array.isArray(data.skills) ? [...data.skills] : [],
           tools: data.tools !== false,
         })
@@ -366,8 +361,7 @@ window.__ModuleLoader__.load({
       const canEdit = draft !== null && data !== null && data.canSave === true && !saving
       const max = data !== null && Number.isSafeInteger(data.maxSkills) ? data.maxSkills : 3
       const dirty = data !== null && draft !== null
-        && (draft.enabled !== data.enabled
-          || draft.tools !== (data.tools !== false)
+        && (draft.tools !== (data.tools !== false)
           || draft.skills.length !== data.skills.length
           || draft.skills.some(name => !data.skills.includes(name)))
 
@@ -379,7 +373,7 @@ window.__ModuleLoader__.load({
           const response = await fetch(STATE_URL, {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ enabled: draft.enabled, skills: draft.skills, tools: draft.tools }),
+            body: JSON.stringify({ skills: draft.skills, tools: draft.tools }),
           })
           const body = await response.json().catch(() => null)
           if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
@@ -390,12 +384,6 @@ window.__ModuleLoader__.load({
         } finally {
           setSaving(false)
         }
-      }
-
-      const toggleEnabled = () => {
-        if (!canEdit) return
-        setDraft(current => ({ ...current, enabled: !current.enabled }))
-        setNotice(null)
       }
 
       const toggleTools = () => {
@@ -421,7 +409,7 @@ window.__ModuleLoader__.load({
 
       const reset = () => {
         if (data === null) return
-        setDraft({ enabled: data.enabled === true, skills: [...data.skills], tools: data.tools !== false })
+        setDraft({ skills: [...data.skills], tools: data.tools !== false })
         setNotice(null)
       }
 
@@ -440,7 +428,6 @@ window.__ModuleLoader__.load({
           onClick: onToggle,
         }, h('span', { className: 'adz-knob' })))
 
-      const head = switchRow(t('enabled'), t('enabledHint'), draft !== null && draft.enabled === true, toggleEnabled)
       const toolsRow = draft === null
         ? null
         : switchRow(t('tools'), t('toolsHint'), draft.tools === true, toggleTools)
@@ -507,7 +494,6 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'adz' },
         h('style', null, CSS),
-        head,
         toolsRow,
         body,
         noticeNode)

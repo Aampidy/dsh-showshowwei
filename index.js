@@ -5,8 +5,8 @@
  * 扣下，等润色 agent 返回后，用改写后的文本替换成一个文本块再放行，因此会话
  * 日志、界面和后续上下文看到的都是润色后的回答，原文不会出现。
  *
- * 主 agent 的系统提示词、工具和上下文完全不变。润色失败、超时、原文不适合
- * 改动或配置关闭时，原样放行，回答不受影响。
+ * 主 agent 的系统提示词、工具和上下文完全不变。润色失败、超时或原文不适合
+ * 改动时，原样放行，回答不受影响。
  */
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -110,7 +110,7 @@ function normalizeSettings(input) {
   const skills = Array.isArray(source.skills)
     ? [...new Set(source.skills.filter(name => typeof name === 'string' && name.trim() !== '').map(name => name.trim()))]
     : []
-  return { enabled: source.enabled !== false, skills, tools: source.tools !== false }
+  return { skills, tools: source.tools !== false }
 }
 
 /** 取一条消息里的纯文本，用来和润色结果比对。 */
@@ -297,7 +297,6 @@ function collectText(chunks) {
 
 /** 判断一次请求是否是需要润色的主 agent 最终回答。 */
 function shouldIntercept(ctx, settings, options, runtime) {
-  if (!settings.enabled) return false
   if (options === null || typeof options !== 'object') return false
   const sessionId = options.sessionId
   if (typeof sessionId !== 'string' || sessionId === '') return false
@@ -740,7 +739,6 @@ async function listAvailableSkills(ctx) {
 async function buildState(ctx, settings) {
   const entry = ctx.fiber?.entry
   return {
-    enabled: settings.enabled,
     skills: settings.skills,
     tools: settings.tools,
     available: await listAvailableSkills(ctx),
@@ -773,7 +771,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
-/** 配置接口：GET 读取状态，POST 保存开关和技能选择。 */
+/** 配置接口：GET 读取状态，POST 保存执行模式和技能选择。 */
 async function handleState(ctx, settings, req, res) {
   try {
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -786,13 +784,12 @@ async function handleState(ctx, settings, req, res) {
       return
     }
     const body = await readJsonBody(req)
-    if (typeof body.enabled !== 'boolean'
-      || (body.skills !== undefined && !Array.isArray(body.skills))
+    if ((body.skills !== undefined && !Array.isArray(body.skills))
       || (body.tools !== undefined && typeof body.tools !== 'boolean')) {
-      sendJson(res, 400, { message: 'enabled 和 tools 必须是布尔值，skills 必须是字符串数组' })
+      sendJson(res, 400, { message: 'skills 必须是字符串数组，tools 必须是布尔值' })
       return
     }
-    const next = normalizeSettings({ enabled: body.enabled, skills: body.skills, tools: body.tools })
+    const next = normalizeSettings({ skills: body.skills, tools: body.tools })
     const entry = ctx.fiber?.entry
     const editor = ctx.get('configEditor')
     if (entry === undefined || editor === undefined) {
@@ -802,7 +799,11 @@ async function handleState(ctx, settings, req, res) {
     // 先取状态再写配置：写入会重建插件，配置接口本身也会随之重建。
     const state = await buildState(ctx, next)
     try {
-      await editor.edit(entry, current => ({ ...current, enabled: next.enabled, skills: next.skills, tools: next.tools }))
+      // 去掉旧版的总开关配置，之后由插件页的启停开关控制。
+      await editor.edit(entry, current => {
+        const { enabled: _enabled, ...rest } = current
+        return { ...rest, skills: next.skills, tools: next.tools }
+      })
     } catch (error) {
       sendJson(res, 500, { message: error instanceof Error ? error.message : String(error) })
       return
@@ -836,7 +837,7 @@ function handlePolishing(runtime, req, res) {
 /**
  * 安装插件：注册最终回答拦截和配置接口。
  * @param ctx 插件上下文。
- * @param config 插件配置（enabled、skills）。
+ * @param config 插件配置（skills、tools）。
  */
 export function apply(ctx, config) {
   const settings = normalizeSettings(config)

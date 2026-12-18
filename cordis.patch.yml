@@ -2,6 +2,5 @@
     - id: ai-deflavor
       name: 'dsh-showshowwei'
       config:
-        enabled: true
         tools: true
         skills: []
