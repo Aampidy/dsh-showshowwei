@@ -1,6 +1,6 @@
 {
   "name": "dsh-showshowwei",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "description": "回答显示前交给独立润色 agent 去掉 AI 腔调的 DSH 插件",
   "license": "MIT",

@@ -54,9 +54,10 @@ git clone https://github.com/Aampidy/dsh-showshowwei.git
 
 ## 配置
 
-侧栏「插件」面板 →「去 AI 味」：插件页这一行的开关控制启停，点开配置只调整执行方式和润色技能。
+侧栏「插件」面板 →「去 AI 味」：插件页这一行的开关控制启停，点开配置可以调整执行方式、润色模型和润色技能。
 
 - **按技能完整执行**：给润色 agent 文件读写和命令工具，让它按技能说明跑脚本。默认开启，回答会明显变慢。
+- **润色模型**：默认跟随主对话，沿用主对话的 provider 和模型，推理强度用模型默认值。候选与 DSH 的模型选择器一致，来自当前可用的模型列表并按提供方分组。选定模型后可以再选它公布的推理强度；「模型默认」不指定强度。已保存但当前不可用的选择会保留并提示。
 - **润色技能**：最多选 3 个，按顺序塞进提示词。候选来自项目和用户目录下的技能。
 
 保存会写回 profile 的 `cordis.patch.yml`，并重载插件一次。配置文件长这样：
@@ -68,6 +69,10 @@ git clone https://github.com/Aampidy/dsh-showshowwei.git
     tools: true
     skills:
       - humanizer-zh
+    model:                # 可选；不写就是跟随主对话
+      provider: aliyun
+      model: deepseek-v4.1-flash-1214
+      reasoningEffort: low
 ```
 
 ## 已润色标签
@@ -93,7 +98,7 @@ git clone https://github.com/Aampidy/dsh-showshowwei.git
 
 - 回答太短（散文不足 60 字）、以代码为主或者超过 24000 字符时不润色。
 - 润色失败或超时，原样放行，界面上没有标签。
-- 润色 agent 沿用主 agent 的 provider 和模型，推理强度用模型默认值。
+- 润色 agent 默认沿用主 agent 的 provider 和模型，推理强度用模型默认值；配置了润色模型后按所选模型和推理强度运行。选中的模型不可用或调用失败时按润色失败处理，原样放行，不会退回主对话的模型。
 - 每次润色会留下一条子会话日志（`origin=subagent`），里面有原文，会被会话检索索引到。
 - 生成过程中点停止，本轮已生成但没润色完的回答不会保留。
 - 按技能完整执行需要权限模式允许执行命令，单条回答会晚 30 秒左右。

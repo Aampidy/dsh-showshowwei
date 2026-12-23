@@ -25,6 +25,20 @@ window.__ModuleLoader__.load({
       skillsHint: '技能说明会交给润色 agent，最多使用前 {max} 个。候选来自 .dsh/skills、~/.dsh/skills 和已安装的技能包。',
       tools: '按技能完整执行',
       toolsHint: '给润色 agent 文件读写和命令工具，让它真的跑技能里的脚本、读参考资料。会明显变慢，需要当前权限允许执行命令。',
+      model: '润色模型',
+      modelHint: '润色子 agent 用哪个模型。默认跟随主对话；候选来自当前可用的 DSH 模型列表，按提供方分组。',
+      modelField: '模型',
+      followMain: '跟随主对话（沿用同一个提供方和模型）',
+      effort: '推理强度',
+      modelDefault: '模型默认',
+      effortHint: '推理强度只列所选模型声明的等级；选「模型默认」时交给模型适配器决定。',
+      modelUnavailable: '已保存但当前不可用：{provider} / {model}',
+      effortUnavailable: '已保存但当前不可用：{effort}',
+      modelListError: '读取模型列表失败，暂时不能更换模型；其它设置仍可保存。',
+      modelEmpty: '当前没有可选的模型，检查一下 DSH 的模型设置。',
+      modelFailures: '部分提供方读取模型列表失败：{message}',
+      modelMissingHint: '这个选择不在当前模型列表里。保存后会继续使用，调用失败时保留原文。',
+      modelUnsaved: '模型选择已修改，还没有保存。点击页面底部「保存」后才会写回配置并用于润色。',
       selected: '已选 {count}/{max}',
       loading: '读取中…',
       loadError: '读取配置失败：{message}',
@@ -61,6 +75,20 @@ window.__ModuleLoader__.load({
       skillsHint: 'Skill instructions are passed to the polishing agent; at most the first {max} are used. Candidates come from .dsh/skills, ~/.dsh/skills, and installed skill packages.',
       tools: 'Run the skill fully',
       toolsHint: 'Give the polishing agent file and command tools so it can run the skill\'s scripts and read its references. Noticeably slower; requires permission to execute commands.',
+      model: 'Polishing model',
+      modelHint: 'Which model the polishing subagent uses. Follow the conversation by default. Candidates are the currently available DSH models, grouped by provider.',
+      modelField: 'Model',
+      followMain: 'Follow the conversation (same provider and model)',
+      effort: 'Reasoning effort',
+      modelDefault: 'Model default',
+      effortHint: 'Reasoning effort lists only the levels declared by the selected model. “Model default” leaves the effort to the model adapter.',
+      modelUnavailable: 'Saved but currently unavailable: {provider} / {model}',
+      effortUnavailable: 'Saved but currently unavailable: {effort}',
+      modelListError: 'Could not read the model list; the model cannot be changed right now. Other settings can still be saved.',
+      modelEmpty: 'No models are available right now. Check the DSH model settings.',
+      modelFailures: 'Some providers failed to list models: {message}',
+      modelMissingHint: 'This selection is not in the current model list. It will still be used; if the call fails, the original answer stays.',
+      modelUnsaved: 'The model choice has changed but is not saved. Click Save at the bottom of the page to write it to the config and use it for polishing.',
       selected: '{count}/{max} selected',
       loading: 'Loading…',
       loadError: 'Could not read the configuration: {message}',
@@ -133,6 +161,11 @@ window.__ModuleLoader__.load({
       .adz-notice[data-kind="error"] { color:var(--dsw-alias-state-error-primary); }
       .adz-notice[data-kind="ok"] { color:var(--dsw-alias-state-success-primary); }
       .adz-notice[data-kind="dirty"] { color:var(--dsw-alias-state-warn-primary); }
+      .adz-fields { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:flex-start; }
+      .adz-field { display:flex; flex-direction:column; gap:4px; min-width:180px; }
+      .adz-field-label { color:var(--dsw-alias-label-secondary); font-size:12px; }
+      .adz-select { font:inherit; font-size:12px; max-width:320px; padding:5px 8px; border-radius:8px; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); }
+      .adz-select:disabled { opacity:.55; cursor:default; }
     `
 
     /** 取文案：先用界面语言，语言没覆盖时退回中文。 */
@@ -220,6 +253,31 @@ window.__ModuleLoader__.load({
     /** 千位以上的 token 缩成 1.2k，标签一行放得下。 */
     function formatTokens(value) {
       return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value)
+    }
+
+    /** 复制润色模型选择，避免把 state 对象直接改掉。 */
+    function cloneModel(value) {
+      if (value === null || typeof value !== 'object') return null
+      return {
+        provider: value.provider,
+        model: value.model,
+        ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort !== ''
+          ? { reasoningEffort: value.reasoningEffort }
+          : {}),
+      }
+    }
+
+    /** 比较两份润色模型选择是否一致。 */
+    function sameModel(left, right) {
+      if (left === null || right === null) return left === right
+      return left.provider === right.provider
+        && left.model === right.model
+        && (left.reasoningEffort ?? '') === (right.reasoningEffort ?? '')
+    }
+
+    /** 下拉选项用的稳定模型键。 */
+    function modelKey(provider, model) {
+      return JSON.stringify([provider, model])
     }
 
     /** 给润色过的最终回答加一个小标签；没有标记就不渲染。 */
@@ -337,6 +395,7 @@ window.__ModuleLoader__.load({
         setDraft({
           skills: Array.isArray(data.skills) ? [...data.skills] : [],
           tools: data.tools !== false,
+          model: cloneModel(data.model),
         })
       }, [])
 
@@ -362,6 +421,7 @@ window.__ModuleLoader__.load({
       const max = data !== null && Number.isSafeInteger(data.maxSkills) ? data.maxSkills : 3
       const dirty = data !== null && draft !== null
         && (draft.tools !== (data.tools !== false)
+          || !sameModel(draft.model, data.model ?? null)
           || draft.skills.length !== data.skills.length
           || draft.skills.some(name => !data.skills.includes(name)))
 
@@ -373,7 +433,7 @@ window.__ModuleLoader__.load({
           const response = await fetch(STATE_URL, {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ skills: draft.skills, tools: draft.tools }),
+            body: JSON.stringify({ skills: draft.skills, tools: draft.tools, model: draft.model }),
           })
           const body = await response.json().catch(() => null)
           if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
@@ -409,7 +469,7 @@ window.__ModuleLoader__.load({
 
       const reset = () => {
         if (data === null) return
-        setDraft({ skills: [...data.skills], tools: data.tools !== false })
+        setDraft({ skills: [...data.skills], tools: data.tools !== false, model: cloneModel(data.model) })
         setNotice(null)
       }
 
@@ -431,6 +491,129 @@ window.__ModuleLoader__.load({
       const toolsRow = draft === null
         ? null
         : switchRow(t('tools'), t('toolsHint'), draft.tools === true, toggleTools)
+
+      const modelGroups = data !== null && data.models !== null && typeof data.models === 'object'
+        && Array.isArray(data.models.groups) ? data.models.groups : []
+      const modelFailures = data !== null && data.models !== null && typeof data.models === 'object'
+        && Array.isArray(data.models.failures) ? data.models.failures : []
+      const selectedDefinition = draft === null || draft.model === null
+        ? undefined
+        : modelGroups.find(group => group.id === draft.model.provider)
+          ?.models?.find(item => item.id === draft.model.model)
+      const selectedEfforts = Array.isArray(selectedDefinition?.reasoning?.efforts)
+        ? selectedDefinition.reasoning.efforts
+        : []
+
+      /** 换模型时丢掉旧模型的推理强度，让新模型用自己的默认值。 */
+      const chooseModel = (value) => {
+        if (!canEdit || draft === null) return
+        if (value === '') {
+          setDraft({ ...draft, model: null })
+          setNotice(null)
+          return
+        }
+        let parsed
+        try {
+          parsed = JSON.parse(value)
+        } catch {
+          return
+        }
+        if (!Array.isArray(parsed) || parsed.length !== 2) return
+        const [provider, modelId] = parsed
+        const target = modelGroups.find(group => group.id === provider)?.models?.find(item => item.id === modelId)
+        if (target === undefined) return
+        setDraft({ ...draft, model: { provider, model: modelId } })
+        setNotice(null)
+      }
+
+      /** 改推理强度；选「模型默认」时去掉这个字段。 */
+      const chooseEffort = (value) => {
+        if (!canEdit || draft === null || draft.model === null) return
+        const next = { provider: draft.model.provider, model: draft.model.model }
+        if (value !== '') next.reasoningEffort = value
+        setDraft({ ...draft, model: next })
+        setNotice(null)
+      }
+
+      let modelSection = null
+      if (data !== null && draft !== null) {
+        const active = draft.model
+        const missingRoute = active !== null && selectedDefinition === undefined
+        const savedEffort = active?.reasoningEffort
+        const missingEffort = typeof savedEffort === 'string'
+          && !selectedEfforts.some(effort => effort.id === savedEffort)
+
+        const modelOptions = [h('option', { key: '__follow', value: '' }, t('followMain'))]
+        if (missingRoute) {
+          modelOptions.push(h('option', {
+            key: '__missing',
+            value: modelKey(active.provider, active.model),
+          }, t('modelUnavailable', { provider: active.provider, model: active.model })))
+        }
+        for (const group of modelGroups) {
+          const items = Array.isArray(group.models) ? group.models : []
+          if (items.length === 0) continue
+          modelOptions.push(h('optgroup', { key: group.id, label: group.name ?? group.id },
+            items.map(item => h('option', { key: item.id, value: modelKey(group.id, item.id) }, item.name ?? item.id))))
+        }
+
+        const modelSelect = h('label', { className: 'adz-field' },
+          h('span', { className: 'adz-field-label' }, t('modelField')),
+          h('select', {
+            className: 'adz-select',
+            value: active === null ? '' : modelKey(active.provider, active.model),
+            disabled: !canEdit,
+            onChange: event => chooseModel(event.target.value),
+          }, modelOptions))
+
+        let effortField = null
+        if (active !== null && (selectedEfforts.length > 0 || typeof savedEffort === 'string')) {
+          const effortOptions = [h('option', { key: '__default', value: '' }, t('modelDefault'))]
+          for (const effort of selectedEfforts) {
+            effortOptions.push(h('option', { key: effort.id, value: effort.id }, effort.name ?? effort.id))
+          }
+          if (missingEffort) {
+            effortOptions.push(h('option', { key: '__missing', value: savedEffort },
+              t('effortUnavailable', { effort: savedEffort })))
+          }
+          effortField = h('label', { className: 'adz-field' },
+            h('span', { className: 'adz-field-label' }, t('effort')),
+            h('select', {
+              className: 'adz-select',
+              value: typeof savedEffort === 'string' ? savedEffort : '',
+              disabled: !canEdit,
+              onChange: event => chooseEffort(event.target.value),
+            }, effortOptions))
+        }
+
+        const failureMessage = modelFailures
+          .map(item => `${item.name ?? item.id ?? ''} · ${item.message ?? ''}`)
+          .join('；')
+
+        modelSection = h('div', { className: 'adz-section' },
+          h('div', { className: 'adz-section-title' }, t('model')),
+          h('div', { className: 'adz-hint' }, t('modelHint')),
+          data.models === null || data.models === undefined
+            ? h('div', { className: 'adz-notice', 'data-kind': 'error' }, t('modelListError'))
+            : null,
+          modelFailures.length > 0
+            ? h('div', { className: 'adz-notice', 'data-kind': 'dirty' },
+              t('modelFailures', { message: failureMessage }))
+            : null,
+          data.models !== null && data.models !== undefined && modelGroups.length === 0 && modelFailures.length === 0
+            ? h('div', { className: 'adz-hint' }, t('modelEmpty'))
+            : null,
+          h('div', { className: 'adz-fields' }, modelSelect, effortField),
+          !sameModel(draft.model, data.model ?? null)
+            ? h('div', { className: 'adz-notice', 'data-kind': 'dirty' }, t('modelUnsaved'))
+            : null,
+          missingRoute
+            ? h('div', { className: 'adz-hint' }, t('modelMissingHint'))
+            : null,
+          effortField !== null
+            ? h('div', { className: 'adz-hint' }, t('effortHint'))
+            : null)
+      }
 
       let body
       if (state.status === 'loading' && data === null) {
@@ -494,6 +677,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'adz' },
         h('style', null, CSS),
+        modelSection,
         toolsRow,
         body,
         noticeNode)

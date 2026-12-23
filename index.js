@@ -104,13 +104,30 @@ function userMessage(text) {
   })
 }
 
+/** 读取配置里的润色模型；不合法时当作没配，退回跟随主对话。 */
+function normalizeModel(input) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined
+  const provider = typeof input.provider === 'string' ? input.provider.trim() : ''
+  const model = typeof input.model === 'string' ? input.model.trim() : ''
+  if (provider === '' || model === '') return undefined
+  const reasoningEffort = typeof input.reasoningEffort === 'string' ? input.reasoningEffort.trim() : ''
+  return reasoningEffort === ''
+    ? { provider, model }
+    : { provider, model, reasoningEffort }
+}
+
 /** 读取插件配置并给出稳定默认值。 */
 function normalizeSettings(input) {
   const source = input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {}
   const skills = Array.isArray(source.skills)
     ? [...new Set(source.skills.filter(name => typeof name === 'string' && name.trim() !== '').map(name => name.trim()))]
     : []
-  return { skills, tools: source.tools !== false }
+  const model = normalizeModel(source.model)
+  return {
+    skills,
+    tools: source.tools !== false,
+    ...(model === undefined ? {} : { model }),
+  }
 }
 
 /** 取一条消息里的纯文本，用来和润色结果比对。 */
@@ -501,7 +518,10 @@ async function loadSkillText(ctx, agent, cwd, names, signal) {
  */
 async function polishAnswer(ctx, settings, runtime, options, original) {
   const agents = ctx.get('agents')
-  if (agents === undefined || typeof options.provider !== 'string' || typeof options.model !== 'string') return undefined
+  const selection = settings.model ?? (typeof options.provider === 'string' && typeof options.model === 'string'
+    ? { provider: options.provider, model: options.model }
+    : undefined)
+  if (agents === undefined || selection === undefined) return undefined
   const parent = agents.get(options.sessionId)
   if (parent === undefined) return undefined
   const signal = options.signal
@@ -542,10 +562,16 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
         origin: 'subagent',
         delegationDepth: depth,
       },
-      agentOptions: { provider: options.provider, model: options.model },
-      setup: async (childCtx) => {
+      agentOptions: {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+      },
+      setup: async (childCtx, childAgent) => {
         // 先挂上预设：不挂的话子 agent 只有全局工具，read、bash 这些一个都没有。
         await mountPreset(ctx, childCtx, parent)
+        // 官方子 agent 会把初始选择写入子会话的 model/selection；只给 agentOptions 的话只是回落。
+        if (typeof childAgent.model?.select === 'function') childAgent.model.select(selection)
         installEditorAgent(ctx, childCtx, scratch)
       },
       signal: deadline.signal,
@@ -735,13 +761,35 @@ async function listAvailableSkills(ctx) {
   return [...found.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
+/** 读取 DSH 的模型目录，供配置页列出与模型选择器一致的候选。 */
+async function loadModelCatalog(ctx) {
+  const controller = ctx.get('modelController')
+  if (controller === undefined || typeof controller.catalog !== 'function') return null
+  try {
+    const catalog = await controller.catalog()
+    return {
+      groups: Array.isArray(catalog?.groups) ? catalog.groups : [],
+      failures: Array.isArray(catalog?.failures) ? catalog.failures : [],
+    }
+  } catch (error) {
+    ctx.logger.warn(`[ai-deflavor] 读取模型列表失败：${error instanceof Error ? error.message : String(error)}`)
+    return null
+  }
+}
+
 /** 组装配置页需要的状态。 */
 async function buildState(ctx, settings) {
   const entry = ctx.fiber?.entry
+  const [available, models] = await Promise.all([
+    listAvailableSkills(ctx),
+    loadModelCatalog(ctx),
+  ])
   return {
     skills: settings.skills,
     tools: settings.tools,
-    available: await listAvailableSkills(ctx),
+    model: settings.model ?? null,
+    models,
+    available,
     canSave: entry !== undefined && ctx.get('configEditor') !== undefined,
     maxSkills: MAX_SKILLS,
   }
@@ -784,12 +832,23 @@ async function handleState(ctx, settings, req, res) {
       return
     }
     const body = await readJsonBody(req)
+    const modelInput = body.model
+    const invalidModel = modelInput !== undefined && modelInput !== null && (
+      typeof modelInput !== 'object' || Array.isArray(modelInput)
+      || typeof modelInput.provider !== 'string' || modelInput.provider.trim() === ''
+      || typeof modelInput.model !== 'string' || modelInput.model.trim() === ''
+      || (modelInput.reasoningEffort !== undefined
+        && (typeof modelInput.reasoningEffort !== 'string' || modelInput.reasoningEffort.trim() === ''))
+    )
     if ((body.skills !== undefined && !Array.isArray(body.skills))
-      || (body.tools !== undefined && typeof body.tools !== 'boolean')) {
-      sendJson(res, 400, { message: 'skills 必须是字符串数组，tools 必须是布尔值' })
+      || (body.tools !== undefined && typeof body.tools !== 'boolean')
+      || invalidModel) {
+      sendJson(res, 400, { message: 'skills 必须是字符串数组，tools 必须是布尔值，model 必须是 { provider, model, reasoningEffort? }' })
       return
     }
-    const next = normalizeSettings({ skills: body.skills, tools: body.tools })
+    // 不带 model 字段的旧页面保存时保留当前模型；null 才表示切回跟随主对话。
+    const model = modelInput === undefined ? settings.model : normalizeModel(modelInput)
+    const next = normalizeSettings({ skills: body.skills, tools: body.tools, model })
     const entry = ctx.fiber?.entry
     const editor = ctx.get('configEditor')
     if (entry === undefined || editor === undefined) {
@@ -801,8 +860,13 @@ async function handleState(ctx, settings, req, res) {
     try {
       // 去掉旧版的总开关配置，之后由插件页的启停开关控制。
       await editor.edit(entry, current => {
-        const { enabled: _enabled, ...rest } = current
-        return { ...rest, skills: next.skills, tools: next.tools }
+        const { enabled: _enabled, model: _model, ...rest } = current
+        return {
+          ...rest,
+          skills: next.skills,
+          tools: next.tools,
+          ...(next.model === undefined ? {} : { model: next.model }),
+        }
       })
     } catch (error) {
       sendJson(res, 500, { message: error instanceof Error ? error.message : String(error) })
