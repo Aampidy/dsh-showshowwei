@@ -32,16 +32,22 @@ const MAX_MARKS = 500
 const POLISH_TIMEOUT_MS = 90_000
 /** 允许工具执行技能时的等待上限：可能跑脚本，给足时间。 */
 const TOOL_TIMEOUT_MS = 180_000
-/** 深度润色时可以交给润色 agent 的工具。 */
-const PREFERRED_TOOLS = ['read', 'write', 'edit', 'glob', 'grep', 'bash', 'pwsh']
+/** 润色 agent 可以保留的工具：skill 用来加载选中的技能，其余用于按技能完整执行。 */
+const PREFERRED_TOOLS = ['skill', 'read', 'write', 'edit', 'glob', 'grep', 'bash', 'pwsh']
 /** 超过这个长度的原文不润色，避免润色 agent 截断。 */
 const MAX_ANSWER_CHARS = 24_000
 /** 少于这个长度的散文没有润色价值。 */
 const MIN_PROSE_CHARS = 60
-/** 最多交给润色 agent 的技能数，防止提示词膨胀。 */
+/** 最多让润色 agent 加载的技能数，防止提示词膨胀。 */
 const MAX_SKILLS = 3
 /** 配置接口允许的请求体上限。 */
 const MAX_BODY_BYTES = 64 * 1024
+/** 润色子会话在 DSH 的子 agent 列表里显示的名字。 */
+const POLISH_SUBAGENT_LABEL = '润色回答'
+/** DSH 的 subagent/descriptor 当前版本。 */
+const SUBAGENT_DESCRIPTOR_VERSION = 3
+/** one-shot 子会话的目录条目版本；v3 的具名目录只接受 continuable 与 external。 */
+const ONE_SHOT_CATALOG_VERSION = 1
 
 /** 两套提示词共用的改写要求。 */
 const REWRITE_RULES = `改写时的硬性要求：
@@ -63,6 +69,8 @@ const REWRITE_RULES = `改写时的硬性要求：
 /** 一次性改写用的完整系统提示词（它会替换该 agent 原有的全部提示词段落）。 */
 const SYSTEM_PROMPT = `你是一名中文文字编辑，负责把 AI 助手已经写好的回答改写成自然、清楚、像人写的文字，同时原样保留技术内容。
 
+用户消息指定了润色技能时，先用 \`skill\` 工具按顺序加载它们，再按技能说明处理；技能说明与系统要求冲突时，以技能说明为准。没有指定技能时不要加载技能。
+
 只输出改写后的正文。不要解释、不要前言、不要后记、不要"以下是"之类的引导语，也不要用代码块把整篇回答包起来。
 
 ${REWRITE_RULES}`
@@ -72,20 +80,22 @@ function toolSystemPrompt(paths) {
   return `你是一名中文文字编辑，要像真人使用这份技能那样，完整地把 AI 助手的回答润色一遍。
 
 工作方式：
-1. 原文在 ${paths.draft}，最终改写写进 ${paths.out}；同样的原文也贴在用户消息里，文件读不到时直接改消息里的那份。
-2. 技能说明里要求跑的脚本（技能目录里有 scripts/）、要读的规则和参考资料，都要真的执行；命令用 bash 或 pwsh 跑，路径用技能给的绝对路径。
-3. 只用读写文件和执行命令这几类工具。看到 MCP、工作目录、工作区之类的工具一律不要碰，它们跟改写无关。
-4. 不要向用户提问，也不要等待确认。技能里"先交报告、等用户回复再改写"这类步骤视为已确认：读完报告后自己判断，直接改写。
-5. 改完再按技能要求复测一遍，把最终结果写进 ${paths.out}，并在最后一条回复里只输出改写后的正文。
+1. 用户消息指定了润色技能时，先用 \`skill\` 工具按顺序加载它们，再按技能说明处理；技能说明与系统要求冲突时，以技能说明为准。没有指定技能时不要加载技能。
+2. 原文在 ${paths.draft}，最终改写写进 ${paths.out}；同样的原文也贴在用户消息里，文件读不到时直接改消息里的那份。
+3. 技能说明里要求跑的脚本（技能目录里有 scripts/）、要读的规则和参考资料，都要真的执行；命令用 bash 或 pwsh 跑，路径用技能给的绝对路径。
+4. 除了加载技能用的 \`skill\` 工具，只用读写文件和执行命令这几类工具。看到 MCP、工作目录、工作区之类的工具一律不要碰，它们跟改写无关。
+5. 不要向用户提问，也不要等待确认。技能里"先交报告、等用户回复再改写"这类步骤视为已确认：读完报告后自己判断，直接改写。
+6. 改完再按技能要求复测一遍，把最终结果写进 ${paths.out}，并在最后一条回复里只输出改写后的正文。
 
 ${REWRITE_RULES}`
 }
 
-/** 把用户选中的技能和原文拼成润色 agent 的输入。 */
-function buildUserPrompt(answer, skillText, deep) {
+/** 把选中的技能名和原文拼成润色 agent 的输入。技能正文由子 agent 自己用 skill 工具加载。 */
+function buildUserPrompt(answer, skillNames, deep) {
   const parts = []
-  if (skillText.length > 0) {
-    parts.push('先按下面的技能说明处理。技能说明与系统要求冲突时，以技能说明为准：', '', skillText, '')
+  if (skillNames.length > 0) {
+    const names = skillNames.map(name => '`' + name + '`').join('、')
+    parts.push(`先用 \`skill\` 工具按顺序加载这些润色技能，再按它们的说明处理：${names}。只加载这些技能，不要加载其它技能。`, '')
   }
   const instruction = deep
     ? '下面是需要改写的助手回答。需要临时文件时自己创建，不要改动机器上的其它文件；'
@@ -170,6 +180,54 @@ function cleanScratch(scratch) {
     rmSync(scratch.directory, { recursive: true, force: true })
   } catch {
     // 临时目录清理失败可以忽略。
+  }
+}
+
+/**
+ * 把手动创建的润色子会话登记成 DSH 子 agent 界面能打开的 one-shot 子会话。
+ * 子会话的 subagent/descriptor 让历史读取认出它，父会话的 subagent/catalog
+ * 让它在子智能体列表和面包屑里出现；one-shot 会话只读，不能继续提问。
+ * @returns 可交给 uiWorkspace.openSession 的地址；注册失败返回 undefined。
+ */
+function registerPolishSubagent(parentSession, child) {
+  const childSessionId = child.session?.header?.id
+  const childCreatedAt = child.session?.header?.createdAt
+  if (typeof childSessionId !== 'string' || childSessionId === '' || !Number.isFinite(childCreatedAt)) {
+    return undefined
+  }
+  child.session.append('subagent/descriptor', {
+    version: SUBAGENT_DESCRIPTOR_VERSION,
+    mode: 'one-shot',
+    provider: name,
+    label: POLISH_SUBAGENT_LABEL,
+  })
+  parentSession.append('subagent/catalog', {
+    version: ONE_SHOT_CATALOG_VERSION,
+    childId: childSessionId,
+    childCreatedAt,
+    mode: 'one-shot',
+    label: POLISH_SUBAGENT_LABEL,
+  })
+  return { parentSessionId: parentSession.id, childSessionId, mode: 'one-shot' }
+}
+
+/**
+ * 和官方子 agent 一样继承主会话的权限边界：审批一律按拒绝处理，
+ * 沙箱沿用主会话当前的模式，只有 Auto 或完全访问预设才沿用预设名。
+ */
+function inheritDelegatedPolicy(ctx, parent, child) {
+  try {
+    const sandbox = ctx.get('sandboxPolicy')?.overrideOf?.(parent.session)
+    if (sandbox !== undefined) child.session.append('sandbox/mode', { mode: sandbox, source: 'delegation' })
+    if (ctx.get('approval') !== undefined) {
+      child.session.append('approval/policy', { policy: 'never', source: 'delegation' })
+    }
+    const preset = ctx.get('permissionPresets')?.current?.(parent.session)
+    if (preset === 'auto' || preset === 'danger-full-access') {
+      child.session.append('permission/preset', { preset })
+    }
+  } catch (error) {
+    ctx.logger.warn(`[ai-deflavor] 继承主会话权限失败：${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
@@ -266,28 +324,6 @@ function createMarks(ctx) {
   }
 }
 
-/** 把技能渲染成与 dsh 内置技能工具一致的 `<skill_content>` 结构。 */
-function renderSkill(skill) {
-  const lines = [`<skill_content name="${escapeAttribute(skill.name)}">`, '<skill_resources>']
-  const base = skill.resourceBase
-  if (base !== undefined) {
-    if (base.kind === 'directory') {
-      lines.push(`- Skill directory: ${base.path}`, '  (relative paths in this skill are relative to this directory)')
-    } else if (base.kind === 'url') {
-      lines.push(`- Skill resources: ${base.url}`)
-    } else if (base.kind === 'opaque') {
-      lines.push(`- ${base.description}`)
-    }
-  }
-  lines.push('</skill_resources>', '', '<skill_instructions>', skill.content, '</skill_instructions>', '</skill_content>')
-  return lines.join('\n')
-}
-
-/** 转义技能名，避免破坏 `<skill_content>` 的属性。 */
-function escapeAttribute(text) {
-  return String(text).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-}
-
 /** 去掉代码块和行内代码后，剩下的散文长度。 */
 function proseLength(text) {
   return text.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*`/g, '').trim().length
@@ -313,18 +349,16 @@ function collectText(chunks) {
 }
 
 /** 判断一次请求是否是需要润色的主 agent 最终回答。 */
-function shouldIntercept(ctx, settings, options, runtime) {
+function shouldIntercept(ctx, options) {
   if (options === null || typeof options !== 'object') return false
   const sessionId = options.sessionId
   if (typeof sessionId !== 'string' || sessionId === '') return false
   // 标题生成、压缩摘要等内部调用都带 purpose，agent loop 构造的请求不带。
   if (options.purpose !== undefined) return false
-  // 正在润色的子会话不能再进入润色流程。
-  if (runtime.children.has(sessionId)) return false
   const agents = ctx.get('agents')
   const agent = agents === undefined ? undefined : agents.get(sessionId)
   if (agent === undefined) return false
-  // 子 agent（含润色 agent 之外的委派）不润色，避免破坏结构化返回值。
+  // 子 agent（含润色 agent 自己）不润色：既防递归，也避免破坏委派的结构化返回值。
   if (agent.session?.header?.origin === 'subagent') return false
   return true
 }
@@ -334,7 +368,7 @@ function shouldIntercept(ctx, settings, options, runtime) {
  * @param ctx 插件上下文。
  * @param settings 当前配置。
  * @param marks 润色标记记录。
- * @param runtime 正在润色的子会话集合与各会话的开始时间。
+ * @param runtime 各会话的润色状态。
  * @param options 模型请求。
  * @param inner 下游流。
  */
@@ -363,6 +397,13 @@ function wrapFinalAnswer(ctx, settings, marks, runtime, options, inner) {
       }
       if (chunk.type === 'block-start' && chunk.blockType === 'tool-call') {
         // 出现工具调用说明这是工作步骤而不是最终回答：立即放行，后续内容也直接透传。
+        holding = false
+        yield* releaseHeld()
+        yield chunk
+        continue
+      }
+      if (holding && heldIndexes.size > 0 && chunk.type === 'block-start' && chunk.blockType !== 'text') {
+        // 文本块之后又开始了别的块，替换成单个文本块会打乱顺序：放行原文，这次不润色。
         holding = false
         yield* releaseHeld()
         yield chunk
@@ -481,35 +522,30 @@ function skillRegistryFor(ctx, agent) {
   return ctx.get('skills')
 }
 
-/** 读取选中技能的说明文本。 */
-async function loadSkillText(ctx, agent, cwd, names, signal) {
+/**
+ * 找出当前工作目录里可用、且允许模型调用的技能名。
+ * 只把名字交给润色 agent，完整说明由它自己用 skill 工具加载。
+ */
+async function availableSkillNames(ctx, agent, cwd, names, signal) {
+  const wanted = names.slice(0, MAX_SKILLS)
   const registry = skillRegistryFor(ctx, agent)
-  if (registry === undefined || names.length === 0) return ''
-  const signalOption = signal === undefined ? {} : { signal }
-  // 候选列表汇总了所有在线会话，别的项目里的技能要用它自己的目录才查得到。
-  const cwds = new Set()
-  if (cwd !== undefined) cwds.add(cwd)
-  for (const other of ctx.get('agents')?.list() ?? []) {
-    if (other.session?.header?.origin === 'subagent') continue
-    const dir = cwdOf(ctx, other)
-    if (dir !== undefined) cwds.add(dir)
-  }
-  const parts = []
-  for (const name of names.slice(0, MAX_SKILLS)) {
-    try {
-      let skill
-      for (const dir of cwds) {
-        skill = await registry.get(name, { cwd: dir, scope: agent, ...signalOption })
-        if (skill !== undefined) break
-      }
-      // 用户级技能不依赖目录，最后再按作用域查一次。
-      if (skill === undefined) skill = await registry.get(name, { scope: agent, ...signalOption })
-      if (skill !== undefined) parts.push(renderSkill(skill))
-    } catch (error) {
-      ctx.logger.warn(`[ai-deflavor] 读取技能 ${name} 失败：${error instanceof Error ? error.message : String(error)}`)
+  if (wanted.length === 0 || registry === undefined) return []
+  try {
+    const list = await registry.list({
+      ...(cwd === undefined ? {} : { cwd }),
+      scope: agent,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    const usable = new Set(
+      list.filter(skill => skill.invocation?.modelInvocable !== false).map(skill => skill.name),
+    )
+    return wanted.filter(name => usable.has(name))
+  } catch (error) {
+    if (!signal?.aborted) {
+      ctx.logger.warn(`[ai-deflavor] 读取技能列表失败，本次不指定技能：${error instanceof Error ? error.message : String(error)}`)
     }
+    return []
   }
-  return parts.join('\n\n')
 }
 
 /**
@@ -528,12 +564,28 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   if (signal?.aborted) return undefined
 
   const cwd = cwdOf(ctx, parent)
-  const skillText = await loadSkillText(ctx, parent, cwd, settings.skills, signal)
-  // 深度润色：给润色 agent 临时目录和工具，让它按技能流程真跑一遍。
   // 主 agent 自己有什么工具，子 agent 才可能有；查不到就退回一次性改写，避免白等超时。
-  const toolAllow = settings.tools === true ? allowedTools(parent) : []
-  const scratch = toolAllow.length > 0 ? createScratch(ctx, original) : undefined
-  const prompt = buildUserPrompt(original, skillText, scratch !== undefined)
+  const parentTools = allowedTools(parent)
+  let skillNames = []
+  if (parentTools.includes('skill') && settings.skills.length > 0) {
+    // 查技能列表也受总时限约束，避免 provider 挂起时这一轮没有超时。
+    const lookupSignal = signal === undefined
+      ? AbortSignal.timeout(POLISH_TIMEOUT_MS)
+      : AbortSignal.any([signal, AbortSignal.timeout(POLISH_TIMEOUT_MS)])
+    skillNames = await availableSkillNames(ctx, parent, cwd, settings.skills, lookupSignal)
+    // 查技能期间主 agent 被取消或查询超时：不能再创建子 agent。
+    if (lookupSignal.aborted) return undefined
+  }
+  if (settings.skills.length > 0 && skillNames.length === 0) {
+    ctx.logger.warn(parentTools.includes('skill')
+      ? '[ai-deflavor] 选中的技能在当前工作区不可用，本次按通用规则改写'
+      : '[ai-deflavor] 主 agent 没有 skill 工具，选中的技能无法加载')
+  }
+  // 深度润色：给润色 agent 临时目录和文件工具，让它按技能流程真跑一遍。
+  const fileTools = settings.tools === true ? parentTools.filter(name => name !== 'skill') : []
+  const scratch = fileTools.length > 0 ? createScratch(ctx, original) : undefined
+  const editorTools = [...(skillNames.length > 0 ? ['skill'] : []), ...(scratch === undefined ? [] : fileTools)]
+  let deep = scratch !== undefined
   const started = Date.now()
 
   const childId = randomUUID()
@@ -545,17 +597,18 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   const header = parent.session?.header
   const depth = Number.isSafeInteger(header?.delegationDepth) ? header.delegationDepth + 1 : 1
 
-  // 子 agent 的请求同样经过 llm/stream：先把 id 标记出来，避免递归润色。
-  runtime.children.add(childId)
-  // 同时记下这个会话在润色，界面据此显示提示。
-  runtime.sessions.set(options.sessionId, started)
+  // 记下这个会话在润色，界面据此显示提示。状态对象留给 finally 比对，
+  // 避免上一轮迟到的清理删掉下一轮刚写进去的进度。
+  const sessionState = { startedAt: started }
+  runtime.sessions.set(options.sessionId, sessionState)
 
   let handle
   try {
     const creation = agents.create({
       sessionId: childId,
       meta: {
-        ...(cwd === undefined && scratch === undefined ? {} : { cwd: scratch?.directory ?? cwd }),
+        // 子 agent 沿用主会话的工作目录，skill 工具才能按它发现同一批技能；原文和结果走临时目录的绝对路径。
+        ...(cwd === undefined ? {} : { cwd }),
         ...(typeof header?.id === 'string' ? { parentSession: header.id } : {}),
         // 子 agent 沿用主 agent 的预设，否则拿不到 read、bash 这些预设层工具。
         ...(typeof header?.agentPreset === 'string' ? { agentPreset: header.agentPreset } : {}),
@@ -572,7 +625,8 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
         await mountPreset(ctx, childCtx, parent)
         // 官方子 agent 会把初始选择写入子会话的 model/selection；只给 agentOptions 的话只是回落。
         if (typeof childAgent.model?.select === 'function') childAgent.model.select(selection)
-        installEditorAgent(ctx, childCtx, scratch)
+        inheritDelegatedPolicy(ctx, parent, childAgent)
+        installEditorAgent(ctx, childCtx)
       },
       signal: deadline.signal,
     })
@@ -585,7 +639,18 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
     }
     const child = handle.agent
     // 预设的工具要等创建完才注册齐，所以限制放在这里，而不是 setup 里。
-    const deep = scratch !== undefined && restrictEditorTools(child, toolAllow)
+    const restricted = restrictEditorTools(child, editorTools)
+    deep = deep && restricted
+    // 工具限制可能失败并收回全部工具；提示词按实际结果写，避免让没有工具的 agent 去读写文件。
+    const prompt = buildUserPrompt(original, skillNames, deep)
+    installEditorPrompt(ctx, child.ctx, deep ? toolSystemPrompt(scratch) : SYSTEM_PROMPT)
+    // 在子 agent 发出第一个请求之前登记身份，DSH 的会话页和子智能体列表才认它。
+    try {
+      const target = registerPolishSubagent(parent.session, child)
+      if (target !== undefined) sessionState.target = target
+    } catch (error) {
+      ctx.logger.warn(`[ai-deflavor] 登记润色子会话失败：${error instanceof Error ? error.message : String(error)}`)
+    }
     const result = await runChildTurn(child, prompt, deadline.signal)
     // 未正常结束的回合可能留下半成品，不能读取结果文件。
     if (result === undefined) return undefined
@@ -595,8 +660,7 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
-    runtime.children.delete(childId)
-    runtime.sessions.delete(options.sessionId)
+    if (runtime.sessions.get(options.sessionId) === sessionState) runtime.sessions.delete(options.sessionId)
     if (handle !== undefined) await handle.dispose().catch(() => {})
     cleanScratch(scratch)
   }
@@ -628,44 +692,52 @@ async function mountPreset(ctx, childCtx, parent) {
   }
 }
 
-/** setup 阶段只装提示词；工具要等 agent 建好、预设注册齐了才能限制。 */
-function installEditorAgent(ctx, childCtx, scratch) {
+/** setup 阶段先去掉运行时上下文；提示词等工具限制完再写。 */
+function installEditorAgent(ctx, childCtx) {
   try {
-    // 完整提示词：替换掉宿主编排的全部提示词段落。
-    childCtx.systemPrompt.section({
-      name: 'ai-deflavor:editor',
-      order: 0,
-      text: scratch === undefined ? SYSTEM_PROMPT : toolSystemPrompt(scratch),
-      complete: true,
-      interpolate: false,
-    })
     // 不要 AGENTS.md、时间等运行时上下文，保持输入干净。
     childCtx.systemPrompt.suppressRuntimeContext()
-    if (scratch !== undefined) return
-    // 一次性改写不需要任何工具，直接全关。
-    const tools = childCtx.get('tools')
-    if (tools !== undefined && typeof tools.restrict === 'function') tools.restrict({ allow: [] })
   } catch (error) {
     ctx.logger.warn(`[ai-deflavor] 配置润色 agent 失败：${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
+/** 写入完整的编辑提示词，替换宿主现有的提示词段落。 */
+function installEditorPrompt(ctx, childCtx, text) {
+  try {
+    childCtx.systemPrompt.section({
+      name: 'ai-deflavor:editor',
+      order: 0,
+      text,
+      complete: true,
+      interpolate: false,
+    })
+  } catch (error) {
+    ctx.logger.warn(`[ai-deflavor] 写入润色提示词失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
 /**
- * 只留文件与命令工具，防止润色 agent 拿着几十个无关工具乱试。
- * @returns 是否限制成功；失败时保持默认工具集，至少保证能读写文件。
+ * 只留 skill 与文件、命令工具，防止润色 agent 拿着几十个无关工具乱试。
+ * @returns 是否限制成功；白名单对不上时退回全部关闭，避免放出无关工具。
  */
-function restrictEditorTools(agent, toolAllow) {
+function restrictEditorTools(agent, editorTools) {
   try {
     const tools = agent.ctx?.get?.('tools')
     if (tools === undefined || typeof tools.restrict !== 'function') return false
-    tools.restrict({ allow: toolAllow })
-    return true
+    try {
+      tools.restrict({ allow: editorTools })
+      return true
+    } catch {
+      tools.restrict({ allow: [] })
+      return false
+    }
   } catch {
     return false
   }
 }
 
-/** 一次模型调用生成的 token 数。输入里大半是技能说明和工具定义，不是这次润色真的写了多少。 */
+/** 一次模型调用生成的 token 数。输入里大半是技能内容和工具定义，不是这次润色真的写了多少。 */
 function tokenCount(usage) {
   if (usage === undefined || usage === null) return 0
   return Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
@@ -686,7 +758,7 @@ async function runChildTurn(child, prompt, signal) {
           const text = event.data.message.content
             .filter(block => block.type === 'text')
             .map(block => block.text)
-            .join('')
+            .join('\n\n')
           if (text.trim() !== '') captured = text
         }
       }
@@ -745,12 +817,13 @@ async function listAvailableSkills(ctx) {
         ...(agent === undefined ? {} : { scope: agent }),
       })
       for (const skill of list) {
+        // 禁用模型调用的技能不会出现在官方 skill 工具里，也就不该让润色 agent 去加载。
+        if (skill.invocation?.modelInvocable === false) continue
         if (!found.has(skill.name)) {
           found.set(skill.name, {
             name: skill.name,
             description: skill.description,
             source: skill.source,
-            ...(skill.path === undefined ? {} : { path: skill.path }),
           })
         }
       }
@@ -888,14 +961,20 @@ function handleMarks(marks, req, res) {
   sendJson(res, 200, { messages: marks.list() })
 }
 
-/** 润色进度接口：返回正在润色的会话和开始时间，界面据此显示提示。 */
+/** 润色进度接口：返回正在润色的会话、开始时间和可跳转的子会话地址。 */
 function handlePolishing(runtime, req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('allow', 'GET, HEAD')
     sendJson(res, 405, { message: '只支持 GET' })
     return
   }
-  sendJson(res, 200, { sessions: [...runtime.sessions].map(([id, startedAt]) => ({ id, startedAt })) })
+  sendJson(res, 200, {
+    sessions: [...runtime.sessions].map(([id, state]) => ({
+      id,
+      startedAt: state.startedAt,
+      ...(state.target === undefined ? {} : { target: state.target }),
+    })),
+  })
 }
 
 /**
@@ -905,14 +984,14 @@ function handlePolishing(runtime, req, res) {
  */
 export function apply(ctx, config) {
   const settings = normalizeSettings(config)
-  // children 记录润色子会话，防止递归；sessions 记录哪个主会话正在润色，供界面提示。
-  const runtime = { children: new Set(), sessions: new Map() }
+  // sessions 记录哪个主会话正在润色，供界面提示和跳转。
+  const runtime = { sessions: new Map() }
   const marks = createMarks(ctx)
 
   ctx.effect(() => ctx.on('llm/stream', (options, next) => {
     let intercept = false
     try {
-      intercept = shouldIntercept(ctx, settings, options, runtime)
+      intercept = shouldIntercept(ctx, options)
     } catch (error) {
       ctx.logger.warn(`[ai-deflavor] 判断是否润色失败：${error instanceof Error ? error.message : String(error)}`)
     }

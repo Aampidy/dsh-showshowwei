@@ -22,9 +22,9 @@ window.__ModuleLoader__.load({
     const zh = {
       summary: '回答显示前，交给独立的润色 agent 去掉 AI 腔调。',
       skills: '润色技能',
-      skillsHint: '技能说明会交给润色 agent，最多使用前 {max} 个。候选来自 .dsh/skills、~/.dsh/skills 和已安装的技能包。',
+      skillsHint: '润色 agent 会用 skill 工具按顺序加载选中的技能，最多使用前 {max} 个。候选来自 .dsh/skills、~/.dsh/skills 和已安装的技能包。',
       tools: '按技能完整执行',
-      toolsHint: '给润色 agent 文件读写和命令工具，让它真的跑技能里的脚本、读参考资料。会明显变慢，需要当前权限允许执行命令。',
+      toolsHint: '给润色 agent 文件读写和命令工具，让它真的跑技能里的脚本、读参考资料。会明显变慢；它沿用主会话的工作目录和权限，也能写这个工作区。',
       model: '润色模型',
       modelHint: '润色子 agent 用哪个模型。默认跟随主对话；候选来自当前可用的 DSH 模型列表，按提供方分组。',
       modelField: '模型',
@@ -63,18 +63,21 @@ window.__ModuleLoader__.load({
       tag: '已润色',
       tagTime: '已润色 {seconds} 秒',
       tagTokens: '{tokens} tokens',
-      tagTitle: '快速改写：没拿到文件工具，只按规则改了一遍；tokens 只算生成。',
+      tagTitle: '快速改写：只读技能说明，没有文件与命令工具；tokens 只算生成。',
       tagTitleDeep: '按技能完整执行：读了原文、跑了技能脚本；tokens 只算生成。',
-      polishing: '正在润色回答…',
-      polishingTime: '正在润色回答，已 {seconds} 秒…',
+      polishing: '正在润色回答',
+      polishingElapsed: '已 {seconds} 秒',
+      polishingOpen: '查看过程',
+      polishingOpenLabel: '查看润色过程',
+      polishingOpenHint: '在子 agent 会话中查看润色进行到哪一步',
     }
 
     const en = {
       summary: 'Give every answer to an independent polishing agent before it is shown.',
       skills: 'Polishing skills',
-      skillsHint: 'Skill instructions are passed to the polishing agent; at most the first {max} are used. Candidates come from .dsh/skills, ~/.dsh/skills, and installed skill packages.',
+      skillsHint: 'The polishing agent loads the selected skills in order with the skill tool; at most the first {max} are used. Candidates come from .dsh/skills, ~/.dsh/skills, and installed skill packages.',
       tools: 'Run the skill fully',
-      toolsHint: 'Give the polishing agent file and command tools so it can run the skill\'s scripts and read its references. Noticeably slower; requires permission to execute commands.',
+      toolsHint: 'Give the polishing agent file and command tools so it can run the skill\'s scripts and read its references. Noticeably slower; it shares the conversation working directory and permissions, including write access to this workspace.',
       model: 'Polishing model',
       modelHint: 'Which model the polishing subagent uses. Follow the conversation by default. Candidates are the currently available DSH models, grouped by provider.',
       modelField: 'Model',
@@ -113,10 +116,13 @@ window.__ModuleLoader__.load({
       tag: 'Polished',
       tagTime: 'Polished {seconds}s',
       tagTokens: '{tokens} tokens',
-      tagTitle: 'Quick rewrite: no file tools were available, so rules only; tokens count generated output.',
+      tagTitle: 'Quick rewrite: skill instructions only, no file or command tools; tokens count generated output.',
       tagTitleDeep: 'Full skill run: the agent read the draft and ran the skill scripts; tokens count generated output.',
-      polishing: 'Polishing the answer…',
-      polishingTime: 'Polishing the answer, {seconds}s…',
+      polishing: 'Polishing the answer',
+      polishingElapsed: '{seconds}s elapsed',
+      polishingOpen: 'View progress',
+      polishingOpenLabel: 'View polishing progress',
+      polishingOpenHint: 'Open the polishing subagent to watch its progress',
     }
 
     /** 技能来源对应的文案键。 */
@@ -178,9 +184,9 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** 读取 Host 状态。 */
-    async function fetchState() {
-      const response = await fetch(STATE_URL, { headers: { accept: 'application/json' } })
+    /** 读取 JSON 接口；非 2xx 时抛出带服务端说明的错误。 */
+    async function getJson(url) {
+      const response = await fetch(url, { headers: { accept: 'application/json' } })
       const body = await response.json().catch(() => null)
       if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
       return body
@@ -193,9 +199,7 @@ window.__ModuleLoader__.load({
       if (!force && Date.now() - marksCache.at < 2000) return marksCache.marks
       if (marksPending === undefined) {
         marksPending = (async () => {
-          const response = await fetch(MARKS_URL, { headers: { accept: 'application/json' } })
-          const body = await response.json().catch(() => null)
-          if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
+          const body = await getJson(MARKS_URL)
           const marks = new Map()
           for (const item of Array.isArray(body?.messages) ? body.messages : []) {
             if (typeof item === 'string') marks.set(item, {})
@@ -215,18 +219,24 @@ window.__ModuleLoader__.load({
       return marksPending
     }
 
-    /** 正在润色的会话：键是会话 id，值是该次润色的开始时间。 */
+    /** 正在润色的会话：键是会话 id，值是该次润色的开始时间和子会话地址。 */
     let polishingPending
     async function loadPolishing() {
       if (polishingPending === undefined) {
         polishingPending = (async () => {
-          const response = await fetch(POLISHING_URL, { headers: { accept: 'application/json' } })
-          const body = await response.json().catch(() => null)
-          if (!response.ok) throw new Error(body?.message ?? `HTTP ${response.status}`)
+          const body = await getJson(POLISHING_URL)
           const sessions = new Map()
           for (const item of Array.isArray(body?.sessions) ? body.sessions : []) {
             if (item !== null && typeof item === 'object' && typeof item.id === 'string') {
-              sessions.set(item.id, Number.isFinite(item.startedAt) ? item.startedAt : undefined)
+              const target = item.target
+              const validTarget = target !== null && typeof target === 'object'
+                && typeof target.parentSessionId === 'string'
+                && typeof target.childSessionId === 'string'
+                && (target.mode === 'one-shot' || target.mode === 'continuable' || target.mode === 'unknown')
+              sessions.set(item.id, {
+                startedAt: Number.isFinite(item.startedAt) ? item.startedAt : undefined,
+                ...(validTarget ? { target } : {}),
+              })
             }
           }
           return sessions
@@ -319,38 +329,152 @@ window.__ModuleLoader__.load({
       return h('span', { style: TAG_STYLE, title }, label)
     }
 
-    /** 润色提示条：在输入框上方居中，不贴着窗口左边。 */
-    const NOTICE_STYLE = {
-      display: 'flex',
-      alignItems: 'center',
-      gap: '6px',
-      width: 'fit-content',
-      alignSelf: 'center',
-      margin: '0 auto 4px',
-      padding: '2px 10px',
-      border: '1px solid var(--dsw-alias-border-l1)',
-      borderRadius: '999px',
-      background: 'var(--dsw-alias-bg-layer-1)',
-      color: 'var(--dsw-alias-label-secondary)',
-      fontSize: '12px',
-      lineHeight: '18px',
-    }
+    /** 润色状态条：沿用宿主 Goal 条的尺寸和层次，整条可点开这次润色的子会话。 */
+    const POLISHING_CSS = `
+      .adz-polish-dock {
+        box-sizing:border-box;
+        width:calc(
+          100% -
+          var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) -
+          var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) -
+          var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset)
+        );
+        margin:0 auto;
+      }
+      .adz-polish-bar {
+        --dsw-elevation-stroke-color:var(--dsw-alias-border-l1);
+        position:relative;
+        isolation:isolate;
+        box-sizing:border-box;
+        display:flex;
+        align-items:center;
+        gap:10px;
+        width:100%;
+        max-width:calc(
+          var(--dsh-composer-card-max-width) -
+          var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) -
+          var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset)
+        );
+        height:36px;
+        margin:0 auto;
+        padding:4px 6px 4px 12px;
+        border:0;
+        border-radius:var(--dsw-radius-md);
+        box-shadow:var(--dsw-elevation-panel);
+        background:transparent;
+        color:var(--dsw-alias-label-primary);
+        font:inherit;
+        text-align:left;
+        cursor:default;
+      }
+      .adz-polish-bar::before {
+        position:absolute;
+        z-index:-1;
+        inset:0;
+        border-radius:inherit;
+        background:var(--dsw-specific-menu);
+        backdrop-filter:var(--dsw-menu-backdrop-filter);
+        content:'';
+        pointer-events:none;
+      }
+      .adz-polish-bar::after {
+        position:absolute;
+        inset:0;
+        border-radius:inherit;
+        box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l2);
+        content:'';
+        opacity:0;
+        pointer-events:none;
+        transition:opacity .12s ease;
+      }
+      .adz-polish-bar:not(:disabled) { cursor:pointer; }
+      .adz-polish-bar:not(:disabled):hover::after { opacity:1; }
+      .adz-polish-bar:focus-visible {
+        outline:var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+        outline-offset:-2px;
+      }
+      .adz-polish-spinner {
+        box-sizing:border-box;
+        flex:none;
+        width:14px;
+        height:14px;
+        border:1.5px solid color-mix(in srgb, var(--dsw-alias-label-deep-diving, var(--dsw-alias-brand-primary)) 24%, transparent);
+        border-top-color:var(--dsw-alias-label-deep-diving, var(--dsw-alias-brand-primary));
+        border-radius:50%;
+        animation:adz-polish-spin .9s linear infinite;
+      }
+      .adz-polish-copy {
+        display:flex;
+        align-items:baseline;
+        gap:8px;
+        flex:1 1 auto;
+        min-width:0;
+        white-space:nowrap;
+      }
+      .adz-polish-label {
+        overflow:hidden;
+        font-size:13px;
+        font-weight:500;
+        line-height:24px;
+        text-overflow:ellipsis;
+      }
+      .adz-polish-elapsed {
+        flex:none;
+        color:var(--dsw-alias-label-secondary);
+        font-size:12px;
+        line-height:18px;
+        font-variant-numeric:tabular-nums;
+      }
+      .adz-polish-action {
+        display:inline-flex;
+        flex:none;
+        align-items:center;
+        gap:2px;
+        height:28px;
+        padding:0 8px;
+        border-radius:var(--dsw-radius-sm);
+        color:var(--dsw-alias-label-secondary);
+        font-size:13px;
+        line-height:24px;
+        white-space:nowrap;
+        transition:background .12s ease,color .12s ease;
+      }
+      .adz-polish-action-icon { transition:transform .12s ease; }
+      .adz-polish-bar:not(:disabled):hover .adz-polish-action {
+        background:var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2));
+        color:var(--dsw-alias-label-primary);
+        text-decoration:underline;
+        text-underline-offset:3px;
+      }
+      .adz-polish-bar:not(:disabled):hover .adz-polish-action-icon { transform:translateX(2px); }
+      .adz-polish-sr {
+        position:absolute;
+        width:1px;
+        height:1px;
+        margin:-1px;
+        padding:0;
+        overflow:hidden;
+        border:0;
+        clip:rect(0 0 0 0);
+        white-space:nowrap;
+      }
+      @keyframes adz-polish-spin { to { transform:rotate(360deg); } }
+      @keyframes adz-polish-enter { from { opacity:0; transform:translateY(2px); } }
+      @media (prefers-reduced-motion:no-preference) {
+        .adz-polish-dock { animation:adz-polish-enter .16s cubic-bezier(.2,.8,.2,1); }
+      }
+      @media (prefers-reduced-motion:reduce) {
+        .adz-polish-spinner { animation:none; }
+        .adz-polish-action-icon { transition:none; }
+      }
+    `
 
-    const DOT_STYLE = {
-      width: '6px',
-      height: '6px',
-      borderRadius: '50%',
-      flex: 'none',
-      background: 'var(--dsw-alias-brand-primary)',
-      animation: 'adz-pulse 1.2s ease-in-out infinite',
-    }
-
-    /** 润色进行中的提示：秒数每秒递增，回答迟迟不出来时也能看出是在改写。 */
+    /** 润色进行中的状态条：秒数每秒递增，整条点开这次润色的子会话。 */
     function PolishingNotice(props) {
       const t = translate(props.t)
       const sessionId = props.sessionId
-      // null 表示这个会话没在润色；undefined 表示在润色但拿不到开始时间。
-      const [startedAt, setStartedAt] = React.useState(null)
+      // null 表示这个会话没在润色；有值表示正在润色，带开始时间和可选的子会话地址。
+      const [polishing, setPolishing] = React.useState(null)
       const [now, setNow] = React.useState(0)
       React.useEffect(() => {
         if (typeof sessionId !== 'string' || sessionId === '') return undefined
@@ -360,10 +484,10 @@ window.__ModuleLoader__.load({
           try {
             const sessions = await loadPolishing()
             if (!active) return
-            setStartedAt(sessions.has(sessionId) ? sessions.get(sessionId) : null)
+            setPolishing(sessions.get(sessionId) ?? null)
             setNow(Date.now())
           } catch {
-            if (active) setStartedAt(null)
+            if (active) setPolishing(null)
           }
           if (active) timer = setTimeout(() => { void tick() }, 1000)
         }
@@ -373,13 +497,54 @@ window.__ModuleLoader__.load({
           if (timer !== undefined) clearTimeout(timer)
         }
       }, [sessionId])
-      if (startedAt === null) return null
-      const seconds = Number.isFinite(startedAt) && now > 0 ? Math.max(0, Math.round((now - startedAt) / 1000)) : undefined
-      const text = seconds === undefined ? t('polishing') : t('polishingTime', { seconds })
-      return h('div', { style: NOTICE_STYLE, role: 'status' },
-        h('style', null, '@keyframes adz-pulse { 0%,100% { opacity:.25 } 50% { opacity:1 } }'),
-        h('span', { style: DOT_STYLE }),
-        h('span', null, text))
+      if (polishing === null) return null
+      const startedAt = polishing.startedAt
+      const seconds = Number.isFinite(startedAt) && now > 0
+        ? Math.max(1, Math.round((now - startedAt) / 1000))
+        : undefined
+      const canOpen = polishing.target !== undefined && typeof props.openTarget === 'function'
+      return h('div', { className: 'adz-polish-dock' },
+        h('style', null, POLISHING_CSS),
+        h('button', {
+          type: 'button',
+          className: 'adz-polish-bar',
+          disabled: !canOpen,
+          ...(canOpen ? {
+            title: t('polishingOpenHint'),
+            'aria-label': t('polishingOpenLabel'),
+            onClick: () => { props.openTarget(polishing.target) },
+          } : {}),
+        },
+          h('span', { className: 'adz-polish-spinner', 'aria-hidden': 'true' }),
+          h('span', { className: 'adz-polish-copy' },
+            h('span', { className: 'adz-polish-label' }, t('polishing')),
+            seconds === undefined
+              ? null
+              : h('span', { className: 'adz-polish-elapsed', 'aria-hidden': 'true' },
+                t('polishingElapsed', { seconds }))),
+          canOpen
+            ? h('span', { className: 'adz-polish-action', 'aria-hidden': 'true' },
+              t('polishingOpen'),
+              h('svg', {
+                className: 'adz-polish-action-icon',
+                width: 14,
+                height: 14,
+                viewBox: '0 0 16 16',
+                fill: 'none',
+              }, h('path', {
+                d: 'M6 3.5 10.5 8 6 12.5',
+                stroke: 'currentColor',
+                strokeWidth: 1.5,
+                strokeLinecap: 'round',
+                strokeLinejoin: 'round',
+              })))
+            : null),
+        h('span', {
+          className: 'adz-polish-sr',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-atomic': 'true',
+        }, t('polishing')))
     }
 
     /** 行配置页组件：本地草稿 + 一次保存。 */
@@ -389,6 +554,7 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState(null)
       const [saving, setSaving] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
+      const loadSeq = React.useRef(0)
 
       const applyData = React.useCallback((data) => {
         setState({ status: 'ready', data, error: null })
@@ -400,10 +566,13 @@ window.__ModuleLoader__.load({
       }, [])
 
       const load = React.useCallback(async () => {
+        const seq = ++loadSeq.current
         setState(current => ({ ...current, status: 'loading', error: null }))
         try {
-          applyData(await fetchState())
+          const data = await getJson(STATE_URL)
+          if (seq === loadSeq.current) applyData(data)
         } catch (error) {
+          if (seq !== loadSeq.current) return
           setState({ status: 'error', data: null, error: String(error?.message ?? error) })
           setDraft(null)
         }
@@ -417,7 +586,8 @@ window.__ModuleLoader__.load({
       if (props.view === 'summary') return h('span', null, t('summary'))
 
       const data = state.data
-      const canEdit = draft !== null && data !== null && data.canSave === true && !saving
+      const loading = state.status === 'loading'
+      const canEdit = draft !== null && data !== null && data.canSave === true && !saving && !loading
       const max = data !== null && Number.isSafeInteger(data.maxSkills) ? data.maxSkills : 3
       const dirty = data !== null && draft !== null
         && (draft.tools !== (data.tools !== false)
@@ -619,7 +789,9 @@ window.__ModuleLoader__.load({
       if (state.status === 'loading' && data === null) {
         body = h('div', { className: 'adz-empty' }, t('loading'))
       } else if (state.status === 'error') {
-        body = h('div', { className: 'adz-notice', 'data-kind': 'error' }, t('loadError', { message: state.error ?? '' }))
+        body = h('div', { className: 'adz-section' },
+          h('div', { className: 'adz-notice', 'data-kind': 'error' }, t('loadError', { message: state.error ?? '' })),
+          h('button', { type: 'button', className: 'adz-button', disabled: saving, onClick: () => { void load() } }, t('refresh')))
       } else if (data !== null && draft !== null) {
         const available = Array.isArray(data.available) ? data.available : []
         const missing = draft.skills
@@ -629,7 +801,7 @@ window.__ModuleLoader__.load({
         body = h('div', { className: 'adz-section' },
           h('div', { className: 'adz-section-head' },
             h('div', { className: 'adz-section-title' }, t('skills')),
-            h('button', { type: 'button', className: 'adz-button', disabled: saving, onClick: () => { void load() } }, t('refresh'))),
+            h('button', { type: 'button', className: 'adz-button', disabled: saving || loading, onClick: () => { void load() } }, t('refresh'))),
           h('div', { className: 'adz-hint' }, t('skillsHint', { max })),
           data.canSave === false
             ? h('div', { className: 'adz-notice', 'data-kind': 'error' }, t('noSave'))
@@ -684,7 +856,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ai-deflavor: 文案')
         // 用当前界面语言取词条；绑定不到时页面退回中文。
@@ -706,11 +878,21 @@ window.__ModuleLoader__.load({
           order: 5,
         }, props => h(PolishedTag, { ...props, t: translateText })))
         // 润色期间在输入框上方给一句提示，避免看起来像断连。
+        const uiWorkspace = ctx.get('uiWorkspace')
+        const openTarget = typeof uiWorkspace?.openSession === 'function'
+          ? (target) => {
+            try {
+              uiWorkspace.openSession(target)
+            } catch (error) {
+              console.warn('[ai-deflavor] 打开润色子会话失败：', error)
+            }
+          }
+          : undefined
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
           name: 'conversation.input.dock',
           id: 'ai-deflavor',
           order: 10,
-        }, props => h(PolishingNotice, { ...props, t: translateText })))
+        }, props => h(PolishingNotice, { ...props, t: translateText, openTarget })))
       },
     }
   },

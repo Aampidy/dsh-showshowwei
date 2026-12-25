@@ -1,6 +1,6 @@
 {
   "name": "dsh-showshowwei",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "回答显示前交给独立润色 agent 去掉 AI 腔调的 DSH 插件",
   "license": "MIT",
@@ -35,7 +35,8 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-plugin-manager",
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   }
