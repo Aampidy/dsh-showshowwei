@@ -1,6 +1,6 @@
 /**
- * 去 AI 味插件的浏览器半边：在「插件」面板里本组合包的行上打开配置页，
- * 编辑执行模式和润色技能。页面只通过 /ai-deflavor/state 读写 Host 状态。
+ * 去 AI 味插件的浏览器半边：在 DSH 设置页和插件页的组合包设置里显示同一份
+ * 配置，编辑执行模式和润色技能。页面只通过 /ai-deflavor/state 读写 Host 状态。
  */
 window.__ModuleLoader__.load({
   id: 'dsh-showshowwei',
@@ -10,8 +10,6 @@ window.__ModuleLoader__.load({
 
     /** 文案命名空间。 */
     const NS = 'ai-deflavor'
-    /** 行配置页的键：`<包名>#<补丁行 id>`，必须与 cordis.patch.yml 一致。 */
-    const ROW_KEY = 'dsh-showshowwei#ai-deflavor'
     /** 与 Host 配置接口约定的路径。 */
     const STATE_URL = '/ai-deflavor/state'
     /** 与 Host 约定的润色标记接口。 */
@@ -20,11 +18,11 @@ window.__ModuleLoader__.load({
     const POLISHING_URL = '/ai-deflavor/polishing'
 
     const zh = {
-      summary: '回答显示前，交给独立的润色 agent 去掉 AI 腔调。',
+      nav: '去 AI 味',
       skills: '润色技能',
       skillsHint: '润色 agent 会用 skill 工具按顺序加载选中的技能，最多使用前 {max} 个。候选来自 .dsh/skills、~/.dsh/skills 和已安装的技能包。',
       tools: '按技能完整执行',
-      toolsHint: '给润色 agent 文件读写和命令工具，让它真的跑技能里的脚本、读参考资料。会明显变慢；它沿用主会话的工作目录和权限，也能写这个工作区。',
+      toolsHint: '给润色 agent 文件读写和命令工具，让它真的跑技能里的脚本、读参考资料。会明显变慢；它沿用主会话的工作目录和权限，也能写这个工作区。主会话在远程执行主机上时退回快速改写。',
       model: '润色模型',
       modelHint: '润色子 agent 用哪个模型。默认跟随主对话；候选来自当前可用的 DSH 模型列表，按提供方分组。',
       modelField: '模型',
@@ -73,11 +71,11 @@ window.__ModuleLoader__.load({
     }
 
     const en = {
-      summary: 'Give every answer to an independent polishing agent before it is shown.',
+      nav: 'AI-flavor remover',
       skills: 'Polishing skills',
       skillsHint: 'The polishing agent loads the selected skills in order with the skill tool; at most the first {max} are used. Candidates come from .dsh/skills, ~/.dsh/skills, and installed skill packages.',
       tools: 'Run the skill fully',
-      toolsHint: 'Give the polishing agent file and command tools so it can run the skill\'s scripts and read its references. Noticeably slower; it shares the conversation working directory and permissions, including write access to this workspace.',
+      toolsHint: 'Give the polishing agent file and command tools so it can run the skill\'s scripts and read its references. Noticeably slower; it shares the conversation working directory and permissions, including write access to this workspace. On a remote execution host, it falls back to a quick rewrite.',
       model: 'Polishing model',
       modelHint: 'Which model the polishing subagent uses. Follow the conversation by default. Candidates are the currently available DSH models, grouped by provider.',
       modelField: 'Model',
@@ -277,6 +275,15 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** 从接口状态生成本地草稿。 */
+    function draftOf(data) {
+      return {
+        skills: Array.isArray(data.skills) ? [...data.skills] : [],
+        tools: data.tools !== false,
+        model: cloneModel(data.model),
+      }
+    }
+
     /** 比较两份润色模型选择是否一致。 */
     function sameModel(left, right) {
       if (left === null || right === null) return left === right
@@ -293,8 +300,8 @@ window.__ModuleLoader__.load({
     /** 给润色过的最终回答加一个小标签；没有标记就不渲染。 */
     function PolishedTag(props) {
       const t = translate(props.t)
-      // null 表示还没确认润色；有值表示润色过，带耗时和 token。
-      const [polished, setPolished] = React.useState(null)
+      // null 表示还没确认润色；结果带上 messageId，只在同一条消息上显示。
+      const [result, setResult] = React.useState(null)
       const messageId = props.messageId
       React.useEffect(() => {
         if (typeof messageId !== 'string' || messageId === '') return undefined
@@ -305,7 +312,7 @@ window.__ModuleLoader__.load({
             const marks = await loadMarks(force)
             if (!active) return
             if (marks.has(messageId)) {
-              setPolished(marks.get(messageId) ?? {})
+              setResult({ messageId, mark: marks.get(messageId) ?? {} })
               return
             }
             // 标记可能刚写下，稍后重取一次；历史消息重取也只是一次请求。
@@ -320,6 +327,7 @@ window.__ModuleLoader__.load({
           if (timer !== undefined) clearTimeout(timer)
         }
       }, [messageId])
+      const polished = result !== null && result.messageId === messageId ? result.mark : null
       if (polished === null) return null
       const parts = []
       if (Number.isFinite(polished.ms)) parts.push(t('tagTime', { seconds: (polished.ms / 1000).toFixed(1) }))
@@ -547,7 +555,7 @@ window.__ModuleLoader__.load({
         }, t('polishing')))
     }
 
-    /** 行配置页组件：本地草稿 + 一次保存。 */
+    /** 设置页组件：本地草稿 + 一次保存。 */
     function ConfigPage(props) {
       const t = translate(props.t)
       const [state, setState] = React.useState({ status: 'loading', data: null, error: null })
@@ -558,11 +566,7 @@ window.__ModuleLoader__.load({
 
       const applyData = React.useCallback((data) => {
         setState({ status: 'ready', data, error: null })
-        setDraft({
-          skills: Array.isArray(data.skills) ? [...data.skills] : [],
-          tools: data.tools !== false,
-          model: cloneModel(data.model),
-        })
+        setDraft(draftOf(data))
       }, [])
 
       const load = React.useCallback(async () => {
@@ -579,11 +583,8 @@ window.__ModuleLoader__.load({
       }, [applyData])
 
       React.useEffect(() => {
-        if (props.view === 'summary') return
         void load()
-      }, [load, props.view])
-
-      if (props.view === 'summary') return h('span', null, t('summary'))
+      }, [load])
 
       const data = state.data
       const loading = state.status === 'loading'
@@ -593,7 +594,7 @@ window.__ModuleLoader__.load({
         && (draft.tools !== (data.tools !== false)
           || !sameModel(draft.model, data.model ?? null)
           || draft.skills.length !== data.skills.length
-          || draft.skills.some(name => !data.skills.includes(name)))
+          || draft.skills.some((name, index) => name !== data.skills[index]))
 
       const save = async () => {
         if (draft === null || data === null || !canEdit) return
@@ -639,7 +640,7 @@ window.__ModuleLoader__.load({
 
       const reset = () => {
         if (data === null) return
-        setDraft({ skills: [...data.skills], tools: data.tools !== false, model: cloneModel(data.model) })
+        setDraft(draftOf(data))
         setNotice(null)
       }
 
@@ -662,10 +663,10 @@ window.__ModuleLoader__.load({
         ? null
         : switchRow(t('tools'), t('toolsHint'), draft.tools === true, toggleTools)
 
-      const modelGroups = data !== null && data.models !== null && typeof data.models === 'object'
-        && Array.isArray(data.models.groups) ? data.models.groups : []
-      const modelFailures = data !== null && data.models !== null && typeof data.models === 'object'
-        && Array.isArray(data.models.failures) ? data.models.failures : []
+      const models = data !== null && data.models !== null && typeof data.models === 'object'
+        && !Array.isArray(data.models) ? data.models : null
+      const modelGroups = Array.isArray(models?.groups) ? models.groups : []
+      const modelFailures = Array.isArray(models?.failures) ? models.failures : []
       const selectedDefinition = draft === null || draft.model === null
         ? undefined
         : modelGroups.find(group => group.id === draft.model.provider)
@@ -763,14 +764,14 @@ window.__ModuleLoader__.load({
         modelSection = h('div', { className: 'adz-section' },
           h('div', { className: 'adz-section-title' }, t('model')),
           h('div', { className: 'adz-hint' }, t('modelHint')),
-          data.models === null || data.models === undefined
+          models === null
             ? h('div', { className: 'adz-notice', 'data-kind': 'error' }, t('modelListError'))
             : null,
           modelFailures.length > 0
             ? h('div', { className: 'adz-notice', 'data-kind': 'dirty' },
               t('modelFailures', { message: failureMessage }))
             : null,
-          data.models !== null && data.models !== undefined && modelGroups.length === 0 && modelFailures.length === 0
+          models !== null && modelGroups.length === 0 && modelFailures.length === 0
             ? h('div', { className: 'adz-hint' }, t('modelEmpty'))
             : null,
           h('div', { className: 'adz-fields' }, modelSelect, effortField),
@@ -866,11 +867,21 @@ window.__ModuleLoader__.load({
         } catch {
           translateText = undefined
         }
-        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-          name: 'plugins.row.config',
-          key: ROW_KEY,
+        const configPage = props => h(ConfigPage, { ...props, t: translateText })
+        // 插件页的组合包设置里直接显示同一份表单，不用再进入组件。
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: 'dsh-showshowwei',
           locale: NS,
-        }, props => h(ConfigPage, { ...props, t: translateText })))
+        }, configPage))
+        // 注册设置分区；插件管理器会自动把同一页挂到对应的插件行上。
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'ai-deflavor',
+          order: 30,
+          label: () => (typeof translateText === 'function' ? translateText('nav') : '去 AI 味'),
+          locale: NS,
+        }, configPage))
         // 每条最终回答的操作栏里加「已润色」标签。
         ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
           name: 'conversation.chat.assistant-actions',

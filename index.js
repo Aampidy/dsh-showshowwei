@@ -151,12 +151,14 @@ function messageText(message) {
 
 /** 深度润色的临时目录：原文、改写结果都放这里，跑完删掉。 */
 function createScratch(ctx, answer) {
+  let directory
   try {
-    const directory = mkdtempSync(join(tmpdir(), 'ai-deflavor-'))
+    directory = mkdtempSync(join(tmpdir(), 'ai-deflavor-'))
     const scratch = { directory, draft: join(directory, 'draft.md'), out: join(directory, 'out.md') }
     writeFileSync(scratch.draft, answer, 'utf8')
     return scratch
   } catch (error) {
+    if (directory !== undefined) cleanScratch({ directory })
     ctx.logger.warn(`[ai-deflavor] 创建临时目录失败：${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
@@ -508,6 +510,22 @@ function cwdOf(ctx, agent) {
   return typeof headerCwd === 'string' && headerCwd !== '' ? headerCwd : undefined
 }
 
+/**
+ * 主会话是否选了非本机的执行主机。查不清时按远程处理，
+ * 宁可退回快速改写，也不把技能脚本跑到本机。
+ */
+function usesRemoteHost(ctx, agent) {
+  try {
+    const policy = ctx.get('execHostPolicy')
+    if (typeof policy?.currentHost === 'function') {
+      return policy.currentHost(agent.session)?.kind !== 'local'
+    }
+    return ctx.get('workingDirectory')?.host?.(agent.session) !== undefined
+  } catch {
+    return true
+  }
+}
+
 /** 主 agent 可见的技能注册表（优先使用它所在 preset 的作用域）。 */
 function skillRegistryFor(ctx, agent) {
   const presets = ctx.get('agentPresets')
@@ -564,16 +582,26 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
   if (signal?.aborted) return undefined
 
   const cwd = cwdOf(ctx, parent)
+  const started = Date.now()
   // 主 agent 自己有什么工具，子 agent 才可能有；查不到就退回一次性改写，避免白等超时。
   const parentTools = allowedTools(parent)
+  const remoteHost = usesRemoteHost(ctx, parent)
+  if (settings.tools === true && remoteHost && parentTools.some(tool => tool !== 'skill')) {
+    ctx.logger.warn('[ai-deflavor] 主会话在远程执行主机上，本次按快速改写处理')
+  }
+  // 深度润色的临时文件在本机，只在主会话也用本机时开启，避免技能脚本跑错机器。
+  const wantDeep = settings.tools === true && !remoteHost && parentTools.some(tool => tool !== 'skill')
+  const deadlineAt = started + (wantDeep ? TOOL_TIMEOUT_MS : POLISH_TIMEOUT_MS)
   let skillNames = []
   if (parentTools.includes('skill') && settings.skills.length > 0) {
-    // 查技能列表也受总时限约束，避免 provider 挂起时这一轮没有超时。
+    // 查技能列表和子 agent 共用同一个总时限，避免 provider 挂起时这一轮没有超时。
+    const remaining = deadlineAt - Date.now()
+    if (remaining <= 0) return undefined
     const lookupSignal = signal === undefined
-      ? AbortSignal.timeout(POLISH_TIMEOUT_MS)
-      : AbortSignal.any([signal, AbortSignal.timeout(POLISH_TIMEOUT_MS)])
+      ? AbortSignal.timeout(remaining)
+      : AbortSignal.any([signal, AbortSignal.timeout(remaining)])
     skillNames = await availableSkillNames(ctx, parent, cwd, settings.skills, lookupSignal)
-    // 查技能期间主 agent 被取消或查询超时：不能再创建子 agent。
+    // 查技能期间主 agent 被取消或总时限已到：不能再创建子 agent。
     if (lookupSignal.aborted) return undefined
   }
   if (settings.skills.length > 0 && skillNames.length === 0) {
@@ -582,15 +610,21 @@ async function polishAnswer(ctx, settings, runtime, options, original) {
       : '[ai-deflavor] 主 agent 没有 skill 工具，选中的技能无法加载')
   }
   // 深度润色：给润色 agent 临时目录和文件工具，让它按技能流程真跑一遍。
-  const fileTools = settings.tools === true ? parentTools.filter(name => name !== 'skill') : []
+  const fileTools = wantDeep ? parentTools.filter(name => name !== 'skill') : []
   const scratch = fileTools.length > 0 ? createScratch(ctx, original) : undefined
   const editorTools = [...(skillNames.length > 0 ? ['skill'] : []), ...(scratch === undefined ? [] : fileTools)]
   let deep = scratch !== undefined
-  const started = Date.now()
+  // 建临时目录失败时退回快速改写，总时限也回到快速润色的上限。
+  const limitAt = started + (scratch === undefined ? POLISH_TIMEOUT_MS : TOOL_TIMEOUT_MS)
+  const remaining = limitAt - Date.now()
+  if (remaining <= 0) {
+    cleanScratch(scratch)
+    return undefined
+  }
 
   const childId = randomUUID()
   const deadline = new AbortController()
-  const timer = setTimeout(() => deadline.abort(new Error('polish timeout')), scratch === undefined ? POLISH_TIMEOUT_MS : TOOL_TIMEOUT_MS)
+  const timer = setTimeout(() => deadline.abort(new Error('polish timeout')), remaining)
   const onAbort = () => { deadline.abort(signal.reason) }
   signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -919,9 +953,13 @@ async function handleState(ctx, settings, req, res) {
       sendJson(res, 400, { message: 'skills 必须是字符串数组，tools 必须是布尔值，model 必须是 { provider, model, reasoningEffort? }' })
       return
     }
-    // 不带 model 字段的旧页面保存时保留当前模型；null 才表示切回跟随主对话。
+    // 请求没带的字段保留当前值；model 为 null 才表示切回跟随主对话。
     const model = modelInput === undefined ? settings.model : normalizeModel(modelInput)
-    const next = normalizeSettings({ skills: body.skills, tools: body.tools, model })
+    const next = normalizeSettings({
+      skills: body.skills === undefined ? settings.skills : body.skills,
+      tools: body.tools === undefined ? settings.tools : body.tools,
+      model,
+    })
     const entry = ctx.fiber?.entry
     const editor = ctx.get('configEditor')
     if (entry === undefined || editor === undefined) {
